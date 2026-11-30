@@ -4,6 +4,7 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -127,8 +128,11 @@ func TestPrepareWritesTheConfigAndSaysWhatTheDaemonNeeds(t *testing.T) {
 	if log := h.log(); !strings.Contains(log, "session-start[") || !strings.Contains(log, "user from CLAUDE_CODE_USER_EMAIL") {
 		t.Fatalf("hook.log does not say where the user came from:\n%s", log)
 	}
-	if info, err := os.Stat(filepath.Join(h.home, ".kontext-plugin")); err != nil || info.Mode().Perm() != 0o700 {
-		t.Fatalf("state folder mode = %v, %v, want 0700", info.Mode().Perm(), err)
+	// Windows has no owner-only bits to read back, and no hosted session.
+	if runtime.GOOS != "windows" {
+		if info, err := os.Stat(filepath.Join(h.home, ".kontext-plugin")); err != nil || info.Mode().Perm() != 0o700 {
+			t.Fatalf("state folder mode = %v, %v, want 0700", info.Mode().Perm(), err)
+		}
 	}
 }
 

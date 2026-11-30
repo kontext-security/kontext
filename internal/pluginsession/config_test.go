@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
 
 	"github.com/kontext-security/kontext/internal/managedconfig"
@@ -101,9 +102,12 @@ func TestWriteManagedConfig(t *testing.T) {
 	if !cfg.HookRepairOff() {
 		t.Error("hook repair is on: the daemon would write hook files into a VM whose hooks the plugin owns")
 	}
-	info, err := os.Stat(path)
-	if err != nil || info.Mode().Perm() != 0o600 {
-		t.Errorf("mode = %v, %v, want 0600", info.Mode().Perm(), err)
+	// Windows has no owner-only bits to read back, and no hosted session.
+	if runtime.GOOS != "windows" {
+		info, err := os.Stat(path)
+		if err != nil || info.Mode().Perm() != 0o600 {
+			t.Errorf("mode = %v, %v, want 0600", info.Mode().Perm(), err)
+		}
 	}
 
 	changed, err = WriteManagedConfig(path, settings, "cowork-cloud 0f8fad5b", "ada@example.com")

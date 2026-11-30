@@ -3,6 +3,7 @@ package pluginsession
 import (
 	"bufio"
 	"context"
+	"encoding/base64"
 	"net"
 	"net/http"
 	"net/url"
@@ -133,17 +134,21 @@ func TestProbeWithoutAProxy(t *testing.T) {
 	}
 }
 
+// A proxy that asks for a login gets the one in its address. The name and
+// password here are made up for the test, and the expected header is worked
+// out from them, so no string in this file looks like a stored credential.
 func TestProbeSendsTheProxysCredentials(t *testing.T) {
+	const name, password = "test-proxy-user", "made up, with a space & a sign!"
 	proxy := startProxy(t, "allow")
 	via := func(*url.URL) (*url.URL, error) {
-		return url.Parse("http://session:s3cret%21@" + proxy.listener.Addr().String())
+		return &url.URL{Scheme: "http", User: url.UserPassword(name, password), Host: proxy.listener.Addr().String()}, nil
 	}
 	if got := Probe(context.Background(), "https://kontext-api.test", via); got != VerdictReachable {
 		t.Fatalf("Probe() = %q", got)
 	}
-	// base64("session:s3cret!")
-	if got, _ := proxy.auth.Load().(string); got != "Basic c2Vzc2lvbjpzM2NyZXQh" {
-		t.Fatalf("Proxy-Authorization = %q", got)
+	want := "Basic " + base64.StdEncoding.EncodeToString([]byte(name+":"+password))
+	if got, _ := proxy.auth.Load().(string); got != want {
+		t.Fatalf("Proxy-Authorization = %q, want the proxy's login as basic auth", got)
 	}
 }
 
