@@ -1890,3 +1890,61 @@ func TestFlushVerifiesNothingWithoutAnAlterationReport(t *testing.T) {
 		}
 	}
 }
+
+// A daemon in a VM the agent's vendor hosts marks the sessions it uploads, so
+// the dashboard can tell them from sessions on someone's own machine.
+func TestFlushMarksSessionsWithTheRuntimeKind(t *testing.T) {
+	store, dbPath := testStore(t)
+	ctx := context.Background()
+
+	var got Payload
+	server := capturePayloadServer(t, &got)
+	t.Cleanup(server.Close)
+	statePath := filepath.Join(t.TempDir(), "stream-state.json")
+	calls := 0
+	// A tool call before each flush moves the session, so it uploads again.
+	flush := func(kind string) {
+		t.Helper()
+		calls++
+		saveTestDecision(t, store, "ses-runtime-kind", fmt.Sprintf("toolu_%d", calls))
+		got = Payload{}
+		if err := Flush(ctx, Options{
+			DBPath:             dbPath,
+			StatePath:          statePath,
+			CloudURL:           server.URL,
+			InstallationID:     "ins_0123456789abcdefghijklmnopqrstuv",
+			InstallToken:       "test-install-token",
+			SessionRuntimeKind: kind,
+			HTTPClient:         server.Client(),
+		}); err != nil {
+			t.Fatalf("Flush() error = %v", err)
+		}
+		if len(got.Sessions) != 1 {
+			t.Fatalf("uploaded %d sessions, want 1", len(got.Sessions))
+		}
+	}
+
+	flush(" cloud ")
+	if kind := got.Sessions[0]["runtime_kind"]; kind != "cloud" {
+		t.Fatalf("runtime_kind = %v, want the daemon's kind, trimmed", kind)
+	}
+	flush("")
+	if kind := got.Sessions[0]["runtime_kind"]; kind != nil {
+		t.Fatalf("runtime_kind = %v, want none from a daemon on someone's own machine", kind)
+	}
+}
+
+// A kind a session row already carries is the session's own and stays.
+func TestMarkRuntimeKindKeepsASessionsOwnKind(t *testing.T) {
+	sessions := []sqlite.LedgerRecord{
+		{"id": "own", "runtime_kind": "coding_agent"},
+		{"id": "blank", "runtime_kind": "  "},
+		{"id": "none", "runtime_kind": nil},
+	}
+	markRuntimeKind(sessions, "cloud")
+	for i, want := range []any{"coding_agent", "cloud", "cloud"} {
+		if got := sessions[i]["runtime_kind"]; got != want {
+			t.Errorf("%v: runtime_kind = %v, want %v", sessions[i]["id"], got, want)
+		}
+	}
+}

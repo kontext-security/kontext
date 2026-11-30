@@ -1142,6 +1142,31 @@ func claudeAccountID() string {
 	return claudeConfig.ClaudeAccountID(home)
 }
 
+// Claude sets these in the processes of a session it hosts. CLAUDE_CODE_REMOTE
+// is "true" in a Claude Code cloud session and in a Cowork task that runs in
+// Anthropic's cloud. The entrypoint is also what tells a hook it is in such a
+// Cowork task (coworkCloudEntrypoint in cmd/kontext).
+const (
+	envClaudeRemote     = "CLAUDE_CODE_REMOTE"
+	envClaudeEntrypoint = "CLAUDE_CODE_ENTRYPOINT"
+)
+
+// cloudRuntimeKind is the runtime_kind of a session that runs in a VM the
+// agent's vendor hosts, not on a machine of the user's. The dashboard marks
+// such sessions in its Agent column.
+const cloudRuntimeKind = "cloud"
+
+// sessionRuntimeKind says where the sessions this daemon observes run. A
+// daemon in a hosted VM is started by a hook there and inherits Claude's
+// environment. A daemon on someone's machine has none of it, also when the
+// session it observes is Cowork's VM on that machine.
+func sessionRuntimeKind() string {
+	if os.Getenv(envClaudeRemote) == "true" || os.Getenv(envClaudeEntrypoint) == "remote_cowork" {
+		return cloudRuntimeKind
+	}
+	return ""
+}
+
 // deviceKeyPingTimeout bounds the workspace ping inside a flush. The flush
 // interval is ~10s; a hung ping must not eat the whole cycle.
 const deviceKeyPingTimeout = 10 * time.Second
@@ -1319,6 +1344,7 @@ func flushManagedStream(ctx context.Context, opts DaemonOptions, dbPath, startup
 		DeviceLabel:                 loadedConfig.Config.Device.Label,
 		UserEmail:                   loadedConfig.Config.Device.UserEmail,
 		ClaudeAccountID:             claudeAccountID,
+		SessionRuntimeKind:          sessionRuntimeKind(),
 		DeploymentVersion:           deploymentVersionWithFallback(opts.FallbackDeploymentVersion),
 		CLIVersion:                  opts.BinaryVersion,
 		HooksFact:                   func() (managedstream.HooksFact, bool) { return managedObserveHooksFact(loadedConfig.Scope) },
