@@ -103,6 +103,11 @@ type Options struct {
 	// per flush, because the user can sign in after the daemon starts. Empty
 	// means unknown and the field is omitted.
 	ClaudeAccountID func() string
+	// SessionRuntimeKind is the runtime_kind of the sessions this daemon
+	// observes, set when the daemon runs somewhere worth telling apart, such
+	// as a VM the agent's vendor hosts. It is put on each uploaded session
+	// that carries none of its own. Empty leaves sessions as they are.
+	SessionRuntimeKind string
 	// DeviceKey resolves the endpoint's stable reconciliation key per flush.
 	// Empty means unknown — the field is omitted, and the hosted side must
 	// read absence as "no key reported", never as "a different device":
@@ -577,7 +582,7 @@ func newPayload(
 		InstallationID:      opts.InstallationID,
 		BatchID:             "batch_" + uuid.NewString(),
 		SentAt:              now.Format(time.RFC3339Nano),
-		Sessions:            nonNilRecords(sessions),
+		Sessions:            markRuntimeKind(nonNilRecords(sessions), opts.SessionRuntimeKind),
 		Actions:             nonNilRecords(actions),
 		Receipts:            nonNilRecords(receipts),
 		RiskTypeAnnotations: riskTypeAnnotations,
@@ -645,6 +650,23 @@ func nonNilRecords(records []sqlite.LedgerRecord) []sqlite.LedgerRecord {
 		return records
 	}
 	return []sqlite.LedgerRecord{}
+}
+
+// markRuntimeKind puts kind on each session that has no runtime_kind of its
+// own. The store never writes that column, so today every session takes it.
+// The hosted ingest has accepted the field since before any CLI sent it, so
+// an older API stores it too.
+func markRuntimeKind(sessions []sqlite.LedgerRecord, kind string) []sqlite.LedgerRecord {
+	kind = strings.TrimSpace(kind)
+	if kind == "" {
+		return sessions
+	}
+	for _, session := range sessions {
+		if own, _ := session["runtime_kind"].(string); strings.TrimSpace(own) == "" {
+			session["runtime_kind"] = kind
+		}
+	}
+	return sessions
 }
 
 // ingestResult is what a hosted ingest response says about the accepted
