@@ -18,6 +18,12 @@ func RunWithExpectedEvent(a agent.Agent, expected hook.HookName, evaluate func(h
 	os.Exit(runWithExpectedEvent(os.Stdin, os.Stdout, os.Stderr, a, expected, evaluate))
 }
 
+// Serve is RunWithExpectedEvent without the exit and with the streams given,
+// for a caller that has something left to do once the hook is answered.
+func Serve(stdin io.Reader, stdout, stderr io.Writer, a agent.Agent, expected hook.HookName, evaluate func(hook.Event) (hook.Result, error)) int {
+	return runWithExpectedEvent(stdin, stdout, stderr, a, expected, evaluate)
+}
+
 func run(stdin io.Reader, stdout, stderr io.Writer, a agent.Agent, evaluate func(hook.Event) (hook.Result, error)) int {
 	return runWithExpectedEvent(stdin, stdout, stderr, a, "", evaluate)
 }
