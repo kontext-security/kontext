@@ -1,0 +1,17 @@
+{
+  "name": "kontext",
+  "version": "0.0.0",
+  "displayName": "Kontext",
+  "description": "Runtime security for Claude Cowork cloud tasks and Claude Code cloud sessions: every tool call is checked against your Kontext policy and recorded.",
+  "author": {
+    "name": "Kontext Security",
+    "url": "https://kontext.security"
+  },
+  "homepage": "https://kontext.security",
+  "keywords": [
+    "agent-security",
+    "policy",
+    "cowork",
+    "claude-code"
+  ]
+}

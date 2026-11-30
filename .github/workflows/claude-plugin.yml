@@ -1,0 +1,77 @@
+name: Claude Plugin
+
+# Builds the Kontext plugin for Claude from plugins/claude and runs its
+# container test: the plugin's hook script and the kontext binary it bundles,
+# in a Linux container with nothing installed, the way a session Claude hosts
+# is. The package is built without a key and uploaded as an artifact. Nothing
+# is published. Not a required check.
+
+on:
+  pull_request:
+    paths:
+      - "plugins/claude/**"
+      - "internal/pluginsession/**"
+      - "internal/claudeenv/**"
+      - "cmd/kontext/plugin_hook*.go"
+      - ".github/workflows/claude-plugin.yml"
+  push:
+    branches:
+      - main
+    paths:
+      - "plugins/claude/**"
+      - "internal/pluginsession/**"
+      - "internal/claudeenv/**"
+      - "cmd/kontext/plugin_hook*.go"
+      - ".github/workflows/claude-plugin.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: claude-plugin-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  package-and-smoke:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # build.sh takes the package's version from the latest tag.
+          fetch-depth: 0
+          persist-credentials: false
+
+      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Build the package without a key
+        run: sh plugins/claude/build.sh --no-config plugins/claude/dist/kontext-claude-plugin.zip
+
+      - name: Check what the package holds
+        run: |
+          set -eu
+          zip=plugins/claude/dist/kontext-claude-plugin.zip
+          unzip -Z1 "$zip" | sort >contents.txt
+          cat contents.txt
+          # A key never ships in this package, and Claude refuses a plugin
+          # with a top-level bin/ folder.
+          ! grep -qx 'config.env' contents.txt
+          ! grep -q '^bin/' contents.txt
+          for want in .claude-plugin/plugin.json hooks/hooks.json scripts/kontext-hook.sh runtime/kontext-linux-amd64 runtime/kontext-linux-arm64; do
+            grep -qx "$want" contents.txt
+          done
+          ! unzip -p "$zip" .claude-plugin/plugin.json | grep -q '"version": "0.0.0"'
+
+      - name: Run the container test
+        run: sh plugins/claude/test/smoke.sh
+
+      - name: Upload the package
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: kontext-claude-plugin
+          path: plugins/claude/dist/kontext-claude-plugin.zip
+          if-no-files-found: error

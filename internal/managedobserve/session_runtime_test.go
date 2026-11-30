@@ -7,6 +7,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/kontext-security/kontext/internal/claudeenv"
 	"github.com/kontext-security/kontext/internal/hermetic"
 	"github.com/kontext-security/kontext/internal/hook"
 	"github.com/kontext-security/kontext/internal/localruntime"
@@ -27,8 +28,8 @@ func TestSessionRuntimeKind(t *testing.T) {
 		"Cowork's VM on the user's own machine": {entrypoint: "local-agent", want: ""},
 	} {
 		t.Run(name, func(t *testing.T) {
-			t.Setenv(envClaudeRemote, tc.remote)
-			t.Setenv(envClaudeEntrypoint, tc.entrypoint)
+			t.Setenv(claudeenv.Remote, tc.remote)
+			t.Setenv(claudeenv.Entrypoint, tc.entrypoint)
 			if got := sessionRuntimeKind(); got != tc.want {
 				t.Fatalf("sessionRuntimeKind() = %q, want %q", got, tc.want)
 			}
@@ -40,8 +41,8 @@ func TestSessionRuntimeKind(t *testing.T) {
 // it, it uploads the session it observes marked as a cloud session. The
 // upload timer never fires, so the upload comes from the turn ending.
 func TestACloudSessionIsMarkedInTheUpload(t *testing.T) {
-	t.Setenv(envClaudeRemote, "true")
-	t.Setenv(envClaudeEntrypoint, "cli")
+	t.Setenv(claudeenv.Remote, "true")
+	t.Setenv(claudeenv.Entrypoint, "cli")
 
 	cloud := &turnEndCloud{enrolmentCloud: enrolmentCloud{alwaysEnrolled: true}}
 	ctx, cancel := context.WithCancel(context.Background())

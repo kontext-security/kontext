@@ -14,6 +14,7 @@ import (
 
 	"github.com/kontext-security/kontext/internal/browserevents"
 	"github.com/kontext-security/kontext/internal/cedarpolicy"
+	"github.com/kontext-security/kontext/internal/claudeenv"
 	"github.com/kontext-security/kontext/internal/claudemanaged"
 	"github.com/kontext-security/kontext/internal/cloudhttp"
 	"github.com/kontext-security/kontext/internal/configwatch"
@@ -1142,15 +1143,6 @@ func claudeAccountID() string {
 	return claudeConfig.ClaudeAccountID(home)
 }
 
-// Claude sets these in the processes of a session it hosts. CLAUDE_CODE_REMOTE
-// is "true" in a Claude Code cloud session and in a Cowork task that runs in
-// Anthropic's cloud. The entrypoint is also what tells a hook it is in such a
-// Cowork task (coworkCloudEntrypoint in cmd/kontext).
-const (
-	envClaudeRemote     = "CLAUDE_CODE_REMOTE"
-	envClaudeEntrypoint = "CLAUDE_CODE_ENTRYPOINT"
-)
-
 // cloudRuntimeKind is the runtime_kind of a session that runs in a VM the
 // agent's vendor hosts, not on a machine of the user's. The dashboard marks
 // such sessions in its Agent column.
@@ -1161,7 +1153,7 @@ const cloudRuntimeKind = "cloud"
 // environment. A daemon on someone's machine has none of it, also when the
 // session it observes is Cowork's VM on that machine.
 func sessionRuntimeKind() string {
-	if os.Getenv(envClaudeRemote) == "true" || os.Getenv(envClaudeEntrypoint) == "remote_cowork" {
+	if claudeenv.Cloud(os.Getenv) {
 		return cloudRuntimeKind
 	}
 	return ""
