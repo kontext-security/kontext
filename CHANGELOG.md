@@ -1,5 +1,13 @@
 # Changelog
 
+## [1.26.0](https://github.com/kontext-security/kontext/compare/v1.25.0...v1.26.0) (2026-12-01)
+
+
+### Features
+
+* **plugin:** add the Kontext plugin for sessions Claude hosts ([#822](https://github.com/kontext-security/kontext/issues/822)) ([c40395b](https://github.com/kontext-security/kontext/commit/c40395bd5a63b090094aecb48fce190db49bdf3d))
+* **release:** attach the Claude plugin package to every release ([#824](https://github.com/kontext-security/kontext/issues/824)) ([3b1676f](https://github.com/kontext-security/kontext/commit/3b1676f37f55609449177c04013575a3d8a6ae41))
+
 ## [1.25.0](https://github.com/kontext-security/kontext/compare/v1.24.1...v1.25.0) (2026-11-30)
 
 
