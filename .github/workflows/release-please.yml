@@ -127,3 +127,15 @@ jobs:
     uses: ./.github/workflows/windows-msi-release.yml
     with:
       tag: ${{ needs.release-please.outputs.tag_name }}
+
+  # The plugin for sessions Claude hosts, built from the release's sources
+  # without a key. A failure here leaves the release's other assets as they
+  # are; run "Claude Plugin Release" by hand for the tag then.
+  claude-plugin:
+    needs: [release-please, goreleaser]
+    if: ${{ needs.release-please.outputs.release_created }}
+    permissions:
+      contents: write
+    uses: ./.github/workflows/claude-plugin-release.yml
+    with:
+      tag: ${{ needs.release-please.outputs.tag_name }}
