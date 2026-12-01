@@ -1,0 +1,109 @@
+name: Claude Plugin Release
+
+# Builds the Kontext plugin for Claude from one release's sources and attaches
+# it to that release, with its checksum. The package holds no key, so it is
+# the same file for every workspace; a workspace's key is added where the
+# package is handed out. It is not signed: Claude asks for no signature, and
+# the two programs inside run only on Linux, like the release's Linux
+# archives. Called by the release workflow after its archives are up, and by
+# hand for a release that already exists and has plugins/claude at its tag.
+
+on:
+  workflow_call:
+    inputs:
+      tag:
+        description: "Release tag, for example v1.26.0"
+        required: true
+        type: string
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Tag of a release whose sources have plugins/claude, for example v1.26.0"
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: claude-plugin-release-${{ inputs.tag }}
+  cancel-in-progress: false
+
+jobs:
+  package:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      # To attach the package to the release.
+      contents: write
+    env:
+      TAG: ${{ inputs.tag }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - name: Check the tag
+        run: |
+          set -eu
+          if ! printf '%s\n' "$TAG" | grep -Eqx 'v[0-9]+\.[0-9]+\.[0-9]+'; then
+            echo "'$TAG' is not a release tag like v1.26.0" >&2
+            exit 1
+          fi
+          echo "KONTEXT_VERSION=${TAG#v}" >>"$GITHUB_ENV"
+          echo "PACKAGE=kontext-claude-plugin-${TAG#v}.zip" >>"$GITHUB_ENV"
+
+      # The plugin's sources as they were at the release.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.tag }}
+          persist-credentials: false
+
+      # The check a package passes before it is published, as it is on the
+      # branch this workflow runs from. A release tagged before the check
+      # existed can then still be given its package by hand.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: checks
+          sparse-checkout: plugins/claude/test
+          persist-credentials: false
+
+      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Build the package without a key
+        run: |
+          set -eu
+          mkdir out
+          VERSION="$KONTEXT_VERSION" sh plugins/claude/build.sh --no-config "out/$PACKAGE"
+
+      - name: Check what the package holds
+        run: sh checks/plugins/claude/test/check-package.sh "out/$PACKAGE" "$KONTEXT_VERSION"
+
+      # The same two programs the package holds, in a container with nothing
+      # installed. A package that fails here is not attached.
+      - name: Run the container test
+        run: sh plugins/claude/test/smoke.sh
+
+      # The release's checksums.txt is left as published; the package gets a
+      # list of its own, in the same format.
+      - name: Write the package's checksum
+        run: |
+          set -eu
+          cd out
+          sha256sum "$PACKAGE" >checksums_claude_plugin.txt
+          cat checksums_claude_plugin.txt
+
+      # A second run for a tag that already has both files uploads nothing. A
+      # run that finds only one of them, after an upload that broke off,
+      # replaces it, so the checksum always matches the package beside it.
+      - name: Attach the package to the release
+        run: |
+          set -eu
+          there=$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json assets --jq '.assets[].name')
+          if printf '%s\n' "$there" | grep -qx "$PACKAGE" &&
+            printf '%s\n' "$there" | grep -qx checksums_claude_plugin.txt; then
+            echo "release $TAG already has $PACKAGE and its checksum; nothing uploaded"
+            exit 0
+          fi
+          gh release upload "$TAG" --repo "$GITHUB_REPOSITORY" --clobber "out/$PACKAGE" out/checksums_claude_plugin.txt
+          gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json assets --jq '.assets[].name'

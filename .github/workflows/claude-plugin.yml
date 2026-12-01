@@ -14,6 +14,7 @@ on:
       - "internal/claudeenv/**"
       - "cmd/kontext/plugin_hook*.go"
       - ".github/workflows/claude-plugin.yml"
+      - ".github/workflows/claude-plugin-release.yml"
   push:
     branches:
       - main
@@ -23,6 +24,7 @@ on:
       - "internal/claudeenv/**"
       - "cmd/kontext/plugin_hook*.go"
       - ".github/workflows/claude-plugin.yml"
+      - ".github/workflows/claude-plugin-release.yml"
   workflow_dispatch:
 
 permissions:
@@ -51,20 +53,11 @@ jobs:
       - name: Build the package without a key
         run: sh plugins/claude/build.sh --no-config plugins/claude/dist/kontext-claude-plugin.zip
 
+      - name: Test the package check
+        run: sh plugins/claude/test/check-package-test.sh
+
       - name: Check what the package holds
-        run: |
-          set -eu
-          zip=plugins/claude/dist/kontext-claude-plugin.zip
-          unzip -Z1 "$zip" | sort >contents.txt
-          cat contents.txt
-          # A key never ships in this package, and Claude refuses a plugin
-          # with a top-level bin/ folder.
-          ! grep -qx 'config.env' contents.txt
-          ! grep -q '^bin/' contents.txt
-          for want in .claude-plugin/plugin.json hooks/hooks.json scripts/kontext-hook.sh runtime/kontext-linux-amd64 runtime/kontext-linux-arm64; do
-            grep -qx "$want" contents.txt
-          done
-          ! unzip -p "$zip" .claude-plugin/plugin.json | grep -q '"version": "0.0.0"'
+        run: sh plugins/claude/test/check-package.sh plugins/claude/dist/kontext-claude-plugin.zip
 
       - name: Run the container test
         run: sh plugins/claude/test/smoke.sh

@@ -95,6 +95,21 @@ Both land in `dist/`. A zip built with `config.env` holds the key: keep it as
 you keep the key. An Owner uploads it in Claude under Organization settings >
 Plugins & skills and sets it to Required.
 
+## Releases
+
+Every kontext release from 1.26.0 on has the package without a key attached,
+built from that release's sources by `.github/workflows/claude-plugin-release.yml`:
+
+- `kontext-claude-plugin-<version>.zip`
+- `checksums_claude_plugin.txt`, its SHA-256 in the format of `checksums.txt`
+
+The package is not signed. Claude asks for no signature on a plugin, and the
+two programs inside run only on Linux. Whoever adds a key to the package
+should check it against the checksum first.
+
+To attach the package to a release that has none, run "Claude Plugin Release"
+by hand with the release's tag.
+
 ## Test
 
 ```bash
@@ -113,6 +128,11 @@ does not cover enrolment, policy or upload.
 
 The Go tests are in `internal/pluginsession` and
 `cmd/kontext/plugin_hook_test.go`.
+
+`sh test/check-package.sh <zip> [version]` is the check a package passes
+before it is published: no settings file and so no key, no top-level `bin/`,
+every file in place and the right version. `sh test/check-package-test.sh`
+tests that check.
 
 ## Known gaps
 
