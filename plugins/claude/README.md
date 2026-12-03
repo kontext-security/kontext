@@ -44,8 +44,32 @@ block: a policy decision, and the refused API host in step 5.
 The user's email comes from `KONTEXT_USER_EMAIL`, then
 `CLAUDE_CODE_USER_EMAIL`, then the account in Claude's config file. A Claude
 Code cloud session has the second. A Cowork cloud task has none of them. It
-does report its Claude account id, and the API names the user from a laptop
-in the same workspace that reported the same account.
+does report its Claude account id, and the API names the user from another
+endpoint in the same workspace that reported the same account with an email
+of its own: a laptop, or a Claude Code cloud session.
+
+## One row per person in Inventory
+
+Every task is a new VM, so every task enrols as a new endpoint. To keep
+Inventory from growing by a row per task, the daemon sends a device key made
+from the Claude account id and the kind of session (`cowork-cloud`,
+`claude-code-cloud` or `cowork-local-vm`), keyed with the workspace's id. A
+Mac sends such a key made from its hardware id.
+
+When a session first reports its key, the API folds away the workspace's
+other endpoints with that key that were last seen before it started. So
+Inventory lists one row per person and kind of session, next to any session
+that is running now. Nothing is deleted: a folded session's calls stay in
+Activity.
+
+- Two sessions of one person at once are both listed. The older one can
+  drop out for a few seconds when the newer one starts, until it reports
+  again.
+- A session that names no Claude account sends no key and keeps its own row.
+  So does a session whose environment sets `KONTEXT_NO_CLAUDE_ACCOUNT` or
+  `KONTEXT_NO_DEVICE_KEY`.
+- Sessions on a package older than this keep their rows until someone
+  removes them in Inventory.
 
 ## When the API host is not allowed
 
@@ -140,7 +164,9 @@ tests that check.
   and by the agent. Use a token made for the plugin, not the one laptops use,
   so it can be revoked on its own.
 - The session runs as root and can rewrite these hooks.
-- Every new task is a new VM and shows up as a new endpoint in Inventory.
+- Every new task is a new VM and a new endpoint. Inventory folds a person's
+  earlier ones away, see "One row per person in Inventory", but only when
+  the next session of that kind starts.
 - A task that is killed in the middle of a turn can lose up to 10 seconds of
   calls. The daemon uploads at the end of each turn and every 10 seconds.
 - The first tool call of a session can wait up to 3 seconds for the policy.

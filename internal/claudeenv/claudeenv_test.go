@@ -27,3 +27,26 @@ func TestCloud(t *testing.T) {
 		})
 	}
 }
+
+// internal/pluginsession tests every case through DetectSurface. This pins
+// the names, which are part of a key the hosted API stores.
+func TestHostedSurfaceNames(t *testing.T) {
+	for name, tc := range map[string]struct {
+		entrypoint, remote, goos string
+		want                     string
+	}{
+		"a Cowork task in Anthropic's cloud": {entrypoint: "remote_cowork", remote: "true", goos: "linux", want: "cowork-cloud"},
+		"a Claude Code cloud session":        {entrypoint: "cli", remote: "true", goos: "linux", want: "claude-code-cloud"},
+		"Cowork's VM on the user's machine":  {entrypoint: "local-agent", goos: "linux", want: "cowork-local-vm"},
+		"a Mac, whatever Claude names there": {entrypoint: "remote_cowork", remote: "true", goos: "darwin"},
+		"a terminal session on Linux":        {entrypoint: "cli", goos: "linux"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			env := map[string]string{Remote: tc.remote, Entrypoint: tc.entrypoint}
+			got, ok := HostedSurface(func(key string) string { return env[key] }, tc.goos)
+			if got != tc.want || ok != (tc.want != "") {
+				t.Fatalf("HostedSurface() = %q, %v, want %q", got, ok, tc.want)
+			}
+		})
+	}
+}
