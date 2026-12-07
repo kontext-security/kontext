@@ -1243,7 +1243,7 @@ func TestUserInstallSkipsGuardedMachineFiles(t *testing.T) {
 	t.Cleanup(func() { privacyfolder.Enabled = enabled })
 	opts, defs := fixture(t, User)
 	home := t.TempDir()
-	t.Setenv("HOME", home)
+	hermetic.SetHome(t, home)
 	for _, link := range []string{machineClaudeDropIn, machineCursorHooks} {
 		target := filepath.Join(home, "Documents", filepath.Base(link))
 		write(t, target, "{not json", 0644)
