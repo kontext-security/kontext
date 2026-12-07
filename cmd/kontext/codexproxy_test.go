@@ -19,6 +19,7 @@ import (
 	"github.com/kontext-security/kontext/internal/codexproxy"
 	"github.com/kontext-security/kontext/internal/codexroute"
 	"github.com/kontext-security/kontext/internal/diagnostic"
+	"github.com/kontext-security/kontext/internal/hermetic"
 	"github.com/kontext-security/kontext/internal/hook"
 	"github.com/kontext-security/kontext/internal/managedobserve"
 )
@@ -195,7 +196,7 @@ func TestTheSessionStartHookUnroutesARouteNothingAnswers(t *testing.T) {
 		t.Skip("Codex is routed through the proxy on macOS only")
 	}
 	home := t.TempDir()
-	t.Setenv("HOME", home)
+	hermetic.SetHome(t, home)
 	t.Setenv("KONTEXT_MANAGED_OBSERVE_DB", filepath.Join(home, "managed-observe", "guard.db"))
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
@@ -241,7 +242,7 @@ func TestCodexProxyDisableStaysUntilEnable(t *testing.T) {
 		t.Skip("Codex is routed through the proxy on macOS only")
 	}
 	home := t.TempDir()
-	t.Setenv("HOME", home)
+	hermetic.SetHome(t, home)
 	t.Setenv("KONTEXT_MANAGED_OBSERVE_DB", filepath.Join(home, "managed-observe", "guard.db"))
 	run := func(args ...string) string {
 		t.Helper()

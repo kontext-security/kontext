@@ -5,6 +5,8 @@ import (
 	"path/filepath"
 	"testing"
 	"time"
+
+	"github.com/kontext-security/kontext/internal/hermetic"
 )
 
 // patientClaudeConfig lifts the read's time limit, so a slow runner can't
@@ -32,8 +34,7 @@ func TestClaudeAccountID(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			patientClaudeConfig(t)
 			home := t.TempDir()
-			t.Setenv("HOME", home)
-			t.Setenv("USERPROFILE", home)
+			hermetic.SetHome(t, home)
 			t.Setenv("CLAUDE_CONFIG_DIR", "")
 			t.Setenv(envClaudeAccount, tc.session)
 			t.Setenv(envNoClaudeAccount, tc.off)
@@ -51,8 +52,7 @@ func TestClaudeAccountID(t *testing.T) {
 func TestClaudeAccountIDIsEmptyInAHostedSessionWithoutOne(t *testing.T) {
 	patientClaudeConfig(t)
 	home := t.TempDir()
-	t.Setenv("HOME", home)
-	t.Setenv("USERPROFILE", home)
+	hermetic.SetHome(t, home)
 	t.Setenv("CLAUDE_CONFIG_DIR", "")
 	t.Setenv(envClaudeAccount, "")
 	t.Setenv(envNoClaudeAccount, "")
