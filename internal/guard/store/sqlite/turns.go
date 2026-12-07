@@ -64,9 +64,6 @@ const (
 	TurnPromptSkipped = "skipped"
 )
 
-// turnTimeLayout is fixed-width UTC, so stored times order as text.
-const turnTimeLayout = "2006-01-02T15:04:05.000000000Z07:00"
-
 // TurnRecord is one turn as the hosted ledger receives it (turn/v1).
 type TurnRecord struct {
 	Schema    string     `json:"schema"`
@@ -103,7 +100,7 @@ func ExcerptTurnPrompt(text string, chars int64, truncated bool, sha256 string) 
 
 // FormatTurnTime renders a turn timestamp as stored and sent.
 func FormatTurnTime(at time.Time) string {
-	return at.UTC().Format(turnTimeLayout)
+	return sortableTime(at)
 }
 
 // SaveTurn stores a minted turn once; saving the same id again does nothing.
@@ -234,11 +231,11 @@ func (s *Store) PruneExportedTurns(ctx context.Context, olderThan time.Time, lim
 		return 0, nil
 	}
 	cutoff := FormatTurnTime(olderThan)
-	revisitFrom := time.Now().UTC().Add(-UsageRevisitWindow).Format(time.RFC3339Nano)
+	revisitFrom := sortableTime(time.Now().UTC().Add(-UsageRevisitWindow))
 	// Mirrors toolUsageSources: a source is revisited while last_seen is
 	// recent, or until its first successful read.
-	const revisited = `(exists(select 1 from tool_usage_records u where u.session_id = %[1]s.session_id) or
- exists(select 1 from tool_usage_sources s where s.session_id = %[1]s.session_id and (s.last_seen >= ? or s.fingerprint = '')))`
+	revisited := `(exists(select 1 from tool_usage_records u where u.session_id = %[1]s.session_id) or
+ exists(select 1 from tool_usage_sources s where s.session_id = %[1]s.session_id and (` + comparableTimeSQL("s.last_seen") + ` >= ? or s.fingerprint = '')))`
 	result, err := s.db.ExecContext(ctx, `delete from turns where rowid in (select t.rowid from turns t where t.exported = 1 and t.started_at < ? and not `+fmt.Sprintf(revisited, "t")+` order by t.started_at limit ?)`,
 		cutoff, revisitFrom, limit)
 	if err != nil {

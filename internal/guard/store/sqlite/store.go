@@ -992,8 +992,8 @@ update agent_sessions
 set status = 'closed', closed_at = ?, updated_at = ?
 where source = 'daemon_observed'
   and status = 'open'
-  and updated_at < ?
-	`, now, now, olderThan.UTC().Format(time.RFC3339Nano))
+  and `+comparableTimeSQL("updated_at")+` < ?
+	`, now, now, sortableTime(olderThan))
 	return err
 }
 
@@ -1936,7 +1936,7 @@ select actions.session_id,
 		) actions
 left join agent_sessions on agent_sessions.id = actions.session_id
 group by actions.session_id, agent_sessions.mode, agent_sessions.status, agent_sessions.created_at, agent_sessions.updated_at, agent_sessions.closed_at
-order by latest_at desc
+order by `+comparableTimeSQL("max(latest_at)")+` desc
 	`)
 	if err != nil {
 		return nil, err
@@ -2005,7 +2005,7 @@ select id, session_id, coalesce(tool_use_id, ''), hook_event_name, coalesce(tool
 	    and coalesce(decision_category, '') <> 'dry_run'
 		)
 	where session_id = ?
-order by created_at desc
+order by `+comparableTimeSQL("created_at")+` desc
 	`, sessionID)
 	if err != nil {
 		return nil, err
