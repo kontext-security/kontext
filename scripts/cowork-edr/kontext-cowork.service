@@ -1,0 +1,21 @@
+[Unit]
+Description=Kontext Cowork EDR Sensor
+After=local-fs.target
+
+[Service]
+Type=simple
+User=root
+Group=root
+Environment=HOME=/var/lib/kontext-cowork
+EnvironmentFile=-/etc/kontext-cowork/service.env
+ExecStartPre=/bin/mkdir -p /run/kontext-cowork
+ExecStartPre=/bin/chown kontext-cowork:kontext-cowork /run/kontext-cowork
+ExecStart=/usr/local/lib/kontext-cowork/kontext-cowork-sensor --enroll-config /etc/kontext-cowork/enroll.json --host-ref-file /etc/kontext-cowork/host-ref --status-file /run/kontext-cowork/status.txt --user kontext-cowork
+Restart=on-failure
+RestartSec=5
+TimeoutStopSec=20
+MemoryMax=512M
+CPUQuota=100%
+
+[Install]
+WantedBy=multi-user.target
