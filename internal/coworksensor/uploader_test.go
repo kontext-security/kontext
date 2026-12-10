@@ -296,3 +296,38 @@ func TestShipperOfflineRetryAndDropAccounting(t *testing.T) {
 		t.Fatalf("second batch dropped_events = %d, want 0", batches[1].DroppedEvents)
 	}
 }
+
+func TestQueuePopBatchAccountsForJSONEscaping(t *testing.T) {
+	q := NewQueue(64, 50)
+	// '<' expands 6x to '\u003c' under Go's encoding/json; 16 * 16,000 raw bytes would
+	// expand to ~1.54 MiB and breach a 256 KiB batch budget if measured unescaped.
+	heavyArg := string(bytes.Repeat([]byte("<"), 16000))
+	for i := 0; i < 16; i++ {
+		q.Enqueue(Event{
+			TS:       "2026-12-10T16:00:00Z",
+			Kind:     EventKindExec,
+			Comm:     "cat",
+			Filename: "/bin/cat",
+			Argv:     []string{"cat", heavyArg},
+		})
+	}
+
+	batch := q.PopBatch(DefaultMaxBatchEvents, DefaultMaxBatchBytes)
+	if len(batch) == 0 || len(batch) >= 16 {
+		t.Fatalf("expected escaping-heavy batch to split well below 16 events, got %d", len(batch))
+	}
+	encoded, err := json.Marshal(Batch{
+		SchemaVersion: SchemaVersion,
+		BootID:        "boot-1:abcd1234",
+		SensorVersion: "0.1.0-test",
+		Arch:          "arm64",
+		HostRef:       "host=test-1",
+		Events:        batch,
+	})
+	if err != nil {
+		t.Fatalf("marshal batch: %v", err)
+	}
+	if len(encoded) > DefaultMaxBatchBytes {
+		t.Fatalf("encoded batch size %d exceeds DefaultMaxBatchBytes (%d)", len(encoded), DefaultMaxBatchBytes)
+	}
+}

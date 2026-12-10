@@ -104,6 +104,24 @@ func TestDecodeExecAndScrubSecrets(t *testing.T) {
 			mustContainAny: "api.example.com",
 		},
 		{
+			name:           "shared ruleset two-token credential flags",
+			argv:           []string{"mycli", "--pwd", "hunter2", "--access-key", "ak-live-999", "--credential", "cred-val-88", "--api_key", "key-77"},
+			forbidden:      []string{"hunter2", "ak-live-999", "cred-val-88", "key-77"},
+			mustContainAny: "[REDACTED_SECRET]",
+		},
+		{
+			name:           "attached passphrase flag and inline shell command",
+			argv:           []string{"gpg", "--batch", "--passphrase=ordinary-value", "--decrypt", "file.gpg"},
+			forbidden:      []string{"ordinary-value"},
+			mustContainAny: "--passphrase=[REDACTED_SECRET]",
+		},
+		{
+			name:           "shell -c inline passphrase and pwd flags",
+			argv:           []string{"/bin/sh", "-c", "gpg --batch --passphrase=ordinary-value --decrypt a && mycli --pwd hunter2"},
+			forbidden:      []string{"ordinary-value", "hunter2"},
+			mustContainAny: "[REDACTED_SECRET]",
+		},
+		{
 			name:           "benign short -p flag preserved",
 			argv:           []string{"ssh", "-p", "2222", "build.internal"},
 			mustContainAny: "2222",

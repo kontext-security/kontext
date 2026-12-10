@@ -133,6 +133,17 @@ if [ -d /run/systemd/system ]; then
     fi
 else
     # Fallback for non-systemd Linux environments.
+    # Keep logs inside a root-owned directory so the unprivileged sensor user cannot
+    # plant a symlink before a reinstall and redirect root's append descriptor.
+    LOG_DIR=/var/log/kontext-cowork
+    install -d -m 0755 -o root -g root "$LOG_DIR"
+    LOG_FILE="$LOG_DIR/sensor.log"
+    if [ -L "$LOG_FILE" ]; then
+        rm -f "$LOG_FILE"
+    fi
+    if [ ! -e "$LOG_FILE" ]; then
+        install -m 0640 -o "$SENSOR_USER" -g "$SENSOR_USER" /dev/null "$LOG_FILE"
+    fi
     if [ -f "$ETC/sensor.pid" ]; then
         old_pid=$(cat "$ETC/sensor.pid" 2>/dev/null || true)
         case "$old_pid" in
@@ -145,7 +156,7 @@ else
         --host-ref-file "$ETC/host-ref" \
         --state-dir "$STATE" \
         --user "$SENSOR_USER" \
-        >> "$STATE/sensor.log" 2>&1 < /dev/null &
+        >> "$LOG_FILE" 2>&1 < /dev/null &
     printf '%s\n' "$!" > "$ETC/sensor.pid"
     chmod 0644 "$ETC/sensor.pid"
 fi

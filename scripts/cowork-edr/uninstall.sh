@@ -34,7 +34,7 @@ case "$EXTRA_STATE" in
         ;;
 esac
 
-rm -rf "$LIB" "$ETC" "$STATE" "$RUN"
+rm -rf "$LIB" "$ETC" "$STATE" "$RUN" /var/log/kontext-cowork
 rm -f "$LEGACY_HOOK"
 echo "Kontext Cowork EDR sensor removed"
 exit 0

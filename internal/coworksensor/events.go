@@ -42,30 +42,18 @@ const (
 )
 
 var (
-	secretEnvKeyPattern = regexp.MustCompile(`^(?:[A-Z0-9]{1,32}_){0,6}(?:PASSWORD|PASSWD|SECRET|TOKEN|API_KEY|APIKEY|ACCESS_KEY|PRIVATE_KEY|AUTH_KEY|CREDENTIAL|CREDENTIALS)$`)
-	inlineSetenvSecret  = regexp.MustCompile(`(--setenv\s+(?:[A-Z0-9]{1,32}_){0,6}(?:PASSWORD|PASSWD|SECRET|TOKEN|API_KEY|APIKEY|ACCESS_KEY|PRIVATE_KEY|AUTH_KEY|CREDENTIAL|CREDENTIALS)\s+)([^\s'"\\]+|'[^']*'|"[^"]*")`)
+	secretEnvKeyPattern = regexp.MustCompile(`^(?:[A-Z0-9]{1,32}_){0,6}(?:PASSWORD|PASSWD|PWD|PASS|PASSPHRASE|SECRET|TOKEN|API_KEY|APIKEY|ACCESS_KEY|PRIVATE_KEY|AUTH_KEY|CREDENTIAL|CREDENTIALS)$`)
+	inlineSetenvSecret  = regexp.MustCompile(`(--setenv\s+(?:[A-Z0-9]{1,32}_){0,6}(?:PASSWORD|PASSWD|PWD|PASS|PASSPHRASE|SECRET|TOKEN|API_KEY|APIKEY|ACCESS_KEY|PRIVATE_KEY|AUTH_KEY|CREDENTIAL|CREDENTIALS)\s+)([^\s'"\\]+|'[^']*'|"[^"]*")`)
 	inlineProxyAuth     = regexp.MustCompile(`(?i)\bproxyauth=[^,'"\s]+`)
 
-	// Unambiguous long CLI flags whose immediately following argv token is a secret.
-	// Short flags like -p are intentionally omitted to avoid breaking benign commands
-	// such as mkdir -p, ssh -p 2222, or docker -p 8080:80.
-	secretValueFlags = map[string]struct{}{
-		"--password":       {},
-		"--passwd":         {},
-		"--passphrase":     {},
-		"--token":          {},
-		"--api-key":        {},
-		"--apikey":         {},
-		"--secret":         {},
-		"--client-secret":  {},
-		"--auth-token":     {},
-		"--access-token":   {},
-		"--refresh-token":  {},
-		"--private-key":    {},
-		"--proxy-password": {},
-		"--db-password":    {},
-		"--bearer":         {},
-	}
+	// Matches the shared payloadcapture sensitive-cli-flag vocabulary (plus passphrase,
+	// auth-token, bearer, and prefixed variants like --db-password or --proxy_password).
+	// Short flags like -p are intentionally omitted so benign commands (mkdir -p, ssh -p 2222)
+	// remain intact; program-specific short flags (mysql -p, sshpass -p, redis-cli -a) are
+	// already handled by payloadcapture.RedactValue.
+	secretFlagNamePattern  = regexp.MustCompile(`(?i)^--(?:[a-z0-9]{1,24}[-_])?(?:api[-_]?key|access[-_]?(?:key|token)|refresh[-_]?token|client[-_]?secret|auth[-_]?token|private[-_]?key|token|secret|password|passwd|pwd|pass|passphrase|credentials?|bearer)$`)
+	attachedSecretFlag     = regexp.MustCompile(`(?i)^(--(?:[a-z0-9]{1,24}[-_])?(?:api[-_]?key|access[-_]?(?:key|token)|refresh[-_]?token|client[-_]?secret|auth[-_]?token|private[-_]?key|token|secret|password|passwd|pwd|pass|passphrase|credentials?|bearer)=).+$`)
+	inlineSecretFlagAssign = regexp.MustCompile(`(?i)(--(?:[a-z0-9]{1,24}[-_])?(?:api[-_]?key|access[-_]?(?:key|token)|refresh[-_]?token|client[-_]?secret|auth[-_]?token|private[-_]?key|token|secret|password|passwd|pwd|pass|passphrase|credentials?|bearer)(?:=|\s+))([^\s&;|)"'\x60]+|"[^"]*"|'[^']*')`)
 )
 
 // Event represents a single scrubbed process-exec or outbound-connect record.
@@ -239,13 +227,17 @@ func RedactEvent(ev Event) Event {
 func scrubInlineArgSecrets(s string) string {
 	s = inlineProxyAuth.ReplaceAllString(s, "proxyauth="+redactedSecret)
 	s = inlineSetenvSecret.ReplaceAllString(s, "${1}"+redactedSecret)
+	if attachedSecretFlag.MatchString(s) {
+		return attachedSecretFlag.ReplaceAllString(s, "${1}"+redactedSecret)
+	}
+	s = inlineSecretFlagAssign.ReplaceAllString(s, "${1}"+redactedSecret)
 	return s
 }
 
 func scrubTwoTokenSecrets(argv []string) {
 	for i := 1; i < len(argv); i++ {
 		prev := argv[i-1]
-		if _, isSecretFlag := secretValueFlags[strings.ToLower(prev)]; isSecretFlag {
+		if secretFlagNamePattern.MatchString(prev) {
 			argv[i] = redactedSecret
 			continue
 		}

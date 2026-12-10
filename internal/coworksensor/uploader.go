@@ -107,9 +107,9 @@ func (q *Queue) PopBatch(maxEvents, maxBytes int) []Event {
 	}
 
 	count := 0
-	usedBytes := 256 // envelope overhead
+	usedBytes := 512 // conservative batch envelope overhead
 	for count < len(q.events) && count < maxEvents {
-		est := estimateEventBytes(q.events[count])
+		est := encodedEventBytes(q.events[count])
 		if count > 0 && usedBytes+est > maxBytes {
 			break
 		}
@@ -184,10 +184,15 @@ func (q *Queue) Len() int {
 	return len(q.events)
 }
 
-func estimateEventBytes(ev Event) int {
-	size := 160 + len(ev.Comm) + len(ev.Filename) + len(ev.Addr)
+func encodedEventBytes(ev Event) int {
+	raw, err := json.Marshal(ev)
+	if err == nil {
+		return len(raw) + 1 // +1 for JSON array comma
+	}
+	// Fallback conservative worst-case bound (6x for \u00XX escaping).
+	size := 256 + 6*(len(ev.Comm)+len(ev.Filename)+len(ev.Addr))
 	for _, a := range ev.Argv {
-		size += len(a) + 4
+		size += 6*len(a) + 4
 	}
 	return size
 }

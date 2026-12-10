@@ -5,6 +5,7 @@ import json
 import os
 from pathlib import Path
 import plistlib
+import tempfile
 import uuid
 
 DEFAULT_PACKAGE = "/Library/Application Support/KontextCoworkEDR/kontext-cowork-edr.tar.gz"
@@ -73,8 +74,22 @@ def main() -> None:
     }
 
     args.output.parent.mkdir(parents=True, exist_ok=True)
-    args.output.write_bytes(plistlib.dumps(profile))
-    os.chmod(args.output, 0o600)
+    payload_bytes = plistlib.dumps(profile)
+    # Create with 0600 atomically so the embedded enrolment_token is never world-readable.
+    fd, tmp_name = tempfile.mkstemp(dir=args.output.parent, prefix=".profile.tmp-")
+    try:
+        os.fchmod(fd, 0o600)
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(payload_bytes)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp_name, args.output)
+    except BaseException:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
     print(args.output.resolve())
 
 
