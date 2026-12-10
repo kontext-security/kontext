@@ -17,7 +17,10 @@ require (
 	mvdan.cc/sh/v3 v3.14.1
 )
 
-require github.com/go-json-experiment/json v1.27.2 // indirect
+require (
+	github.com/cilium/ebpf v0.22.0 // indirect
+	github.com/go-json-experiment/json v1.27.2 // indirect
+)
 
 require (
 	github.com/dustin/go-humanize v1.1.0 // indirect
@@ -25,7 +28,7 @@ require (
 	github.com/mattn/go-isatty v0.0.24 // indirect
 	github.com/ncruces/go-strftime v1.1.0 // indirect
 	github.com/remyoudompheng/bigfft v0.0.0-20230129092748-24d4a6f8daec // indirect
-	github.com/spf13/pflag v1.0.9
+	github.com/spf13/pflag v1.0.10
 	golang.org/x/exp v0.0.0-20220921023135-46d9e7742f1e // indirect
 	gonum.org/v1/gonum v0.17.0
 	modernc.org/libc v1.80.1 // indirect
