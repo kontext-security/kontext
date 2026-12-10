@@ -20,11 +20,12 @@ install -m 0644 -o root -g wheel "$ARCHIVE" "$DEST/kontext-cowork-edr.tar.gz"
 install -m 0644 -o root -g wheel "$SIG" "$DEST/kontext-cowork-edr.tar.gz.sig"
 
 if [ -n "$ARGS" ]; then
-    printf '%s' "$ARGS" > "$DEST/kontext-cowork-edr.args"
-    chmod 0644 "$DEST/kontext-cowork-edr.args"
-    chown root:wheel "$DEST/kontext-cowork-edr.args"
-else
+    printf '%s' "$ARGS" > "$DEST/kontext-cowork-edr.tar.gz.args"
+    chmod 0644 "$DEST/kontext-cowork-edr.tar.gz.args"
+    chown root:wheel "$DEST/kontext-cowork-edr.tar.gz.args"
     rm -f "$DEST/kontext-cowork-edr.args"
+else
+    rm -f "$DEST/kontext-cowork-edr.tar.gz.args" "$DEST/kontext-cowork-edr.args"
 fi
 
 echo "Staged Cowork EDR package in $DEST"
