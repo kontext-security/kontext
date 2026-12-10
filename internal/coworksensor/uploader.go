@@ -209,6 +209,7 @@ type ShipperOptions struct {
 	MaxBackoff        time.Duration
 	MaxBatchEvents    int
 	MaxBatchBytes     int
+	Status            *StatusWriter
 	Log               io.Writer
 	Now               func() time.Time
 }
@@ -448,6 +449,11 @@ func (s *Shipper) enrol(ctx context.Context) error {
 		return fmt.Errorf("persist credentials: %w", err)
 	}
 	s.creds = &creds
+	s.opts.Status.Update(func(st *StatusSnapshot) {
+		st.State = "enrolled"
+		st.InstallationID = creds.InstallationID
+		st.LastError = ""
+	})
 	fmt.Fprintf(s.opts.Log, "cowork-sensor: enrolled installation %s\n", creds.InstallationID)
 	return nil
 }
@@ -509,6 +515,13 @@ func (s *Shipper) postBatch(ctx context.Context, events []Event) error {
 		s.ackedKernelDrops = curKernelDrops
 		s.lastSuccessAt = now
 		s.resetBackoff()
+		s.opts.Status.Update(func(st *StatusSnapshot) {
+			st.State = "streaming"
+			st.InstallationID = s.creds.InstallationID
+			st.BatchesSent++
+			st.EventsSent += uint64(len(events))
+			st.LastError = ""
+		})
 		return nil
 
 	case resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden:
@@ -547,6 +560,9 @@ func (s *Shipper) scheduleBackoff(now time.Time, err error) {
 		}
 	}
 	s.nextRetryAt = now.Add(s.backoff)
+	s.opts.Status.Update(func(st *StatusSnapshot) {
+		st.LastError = err.Error()
+	})
 	fmt.Fprintf(s.opts.Log, "cowork-sensor: %v; retrying in %s\n", err, s.backoff)
 }
 

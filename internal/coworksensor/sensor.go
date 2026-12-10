@@ -10,6 +10,7 @@ type RunOptions struct {
 	EnrollConfigPath  string
 	HostRefPath       string
 	StateDir          string
+	StatusFilePath    string
 	SensorUser        string
 	SensorVersion     string
 	FlushInterval     time.Duration

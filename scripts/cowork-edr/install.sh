@@ -11,6 +11,7 @@ set -eu
 LIB=/usr/local/lib/kontext-cowork
 ETC=/etc/kontext-cowork
 STATE=/var/lib/kontext-cowork
+RUN=/run/kontext-cowork
 SENSOR_USER=kontext-cowork
 UNIT_PATH=/etc/systemd/system/kontext-cowork.service
 LEGACY_HOOK=/etc/claude-code/managed-settings.d/95-kontext-cowork.json
@@ -61,6 +62,7 @@ fi
 install -d -m 0755 -o root -g root "$LIB"
 install -d -m 0700 -o root -g root "$ETC"
 install -d -m 0700 -o "$SENSOR_USER" -g "$SENSOR_USER" "$STATE"
+install -d -m 0755 -o "$SENSOR_USER" -g "$SENSOR_USER" "$RUN"
 
 # Copy config strictly as raw bytes into root-only storage before the ephemeral
 # unpack directory and COWORK_EDR_INTEGRATION_CONFIG_FILE are cleaned up.

@@ -32,23 +32,38 @@ func Run(ctx context.Context, opts RunOptions) error {
 		return errors.New("state dir is required")
 	}
 
+	status := NewStatusWriter(opts.StatusFilePath, StatusSnapshot{
+		State:     "starting",
+		Version:   opts.SensorVersion,
+		Arch:      runtime.GOARCH,
+		PID:       os.Getpid(),
+		UID:       os.Geteuid(),
+		GID:       os.Getegid(),
+		UpdatedAt: time.Now().UTC(),
+	})
+
 	enrollCfg, err := LoadEnrollConfig(opts.EnrollConfigPath)
 	if err != nil {
+		status.Update(func(st *StatusSnapshot) { st.State = "config_error"; st.LastError = err.Error() })
 		return err
 	}
 	hostRef, err := LoadHostRef(opts.HostRefPath)
 	if err != nil {
+		status.Update(func(st *StatusSnapshot) { st.State = "config_error"; st.LastError = err.Error() })
 		return err
 	}
+	status.Update(func(st *StatusSnapshot) { st.HostRef = hostRef })
 
 	probe, err := bpf.Open(uint32(os.Getpid()))
 	if err != nil {
+		status.Update(func(st *StatusSnapshot) { st.State = "bpf_error"; st.LastError = err.Error() })
 		return fmt.Errorf("start eBPF probe: %w", err)
 	}
 	defer func() { _ = probe.Close() }()
 
 	if opts.SensorUser != "" {
 		if err := DropPrivileges(opts.SensorUser); err != nil {
+			status.Update(func(st *StatusSnapshot) { st.State = "privdrop_error"; st.LastError = err.Error() })
 			return fmt.Errorf("drop privileges to %q: %w", opts.SensorUser, err)
 		}
 	}
@@ -65,11 +80,22 @@ func Run(ctx context.Context, opts RunOptions) error {
 		KernelDrops:       probe.KernelDrops,
 		FlushInterval:     opts.FlushInterval,
 		HeartbeatInterval: opts.HeartbeatInterval,
+		Status:            status,
 		Log:               log,
 	})
 	if err != nil {
+		status.Update(func(st *StatusSnapshot) { st.State = "shipper_error"; st.LastError = err.Error() })
 		return fmt.Errorf("init shipper: %w", err)
 	}
+
+	status.Update(func(st *StatusSnapshot) {
+		st.State = "ready"
+		st.UID = os.Geteuid()
+		st.GID = os.Getegid()
+		if shipper.creds != nil {
+			st.InstallationID = shipper.creds.InstallationID
+		}
+	})
 
 	fmt.Fprintf(log, "cowork-sensor: ready (version=%s arch=%s pid=%d uid=%d)\n",
 		opts.SensorVersion, runtime.GOARCH, os.Getpid(), os.Geteuid())
@@ -96,6 +122,7 @@ func Run(ctx context.Context, opts RunOptions) error {
 				continue
 			}
 			queue.Enqueue(ev)
+			status.IncEventsDecoded()
 		}
 	}()
 
