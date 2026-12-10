@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"fmt"
 	"net/netip"
+	"regexp"
 	"strings"
 	"time"
 
@@ -37,6 +38,34 @@ const (
 
 	maxArgvElements = 256
 	maxArgBytes     = 16000
+	redactedSecret  = "[REDACTED_SECRET]"
+)
+
+var (
+	secretEnvKeyPattern = regexp.MustCompile(`^(?:[A-Z0-9]{1,32}_){0,6}(?:PASSWORD|PASSWD|SECRET|TOKEN|API_KEY|APIKEY|ACCESS_KEY|PRIVATE_KEY|AUTH_KEY|CREDENTIAL|CREDENTIALS)$`)
+	inlineSetenvSecret  = regexp.MustCompile(`(--setenv\s+(?:[A-Z0-9]{1,32}_){0,6}(?:PASSWORD|PASSWD|SECRET|TOKEN|API_KEY|APIKEY|ACCESS_KEY|PRIVATE_KEY|AUTH_KEY|CREDENTIAL|CREDENTIALS)\s+)([^\s'"\\]+|'[^']*'|"[^"]*")`)
+	inlineProxyAuth     = regexp.MustCompile(`(?i)\bproxyauth=[^,'"\s]+`)
+
+	// Unambiguous long CLI flags whose immediately following argv token is a secret.
+	// Short flags like -p are intentionally omitted to avoid breaking benign commands
+	// such as mkdir -p, ssh -p 2222, or docker -p 8080:80.
+	secretValueFlags = map[string]struct{}{
+		"--password":       {},
+		"--passwd":         {},
+		"--passphrase":     {},
+		"--token":          {},
+		"--api-key":        {},
+		"--apikey":         {},
+		"--secret":         {},
+		"--client-secret":  {},
+		"--auth-token":     {},
+		"--access-token":   {},
+		"--refresh-token":  {},
+		"--private-key":    {},
+		"--proxy-password": {},
+		"--db-password":    {},
+		"--bearer":         {},
+	}
 )
 
 // Event represents a single scrubbed process-exec or outbound-connect record.
@@ -192,17 +221,38 @@ func RedactEvent(ev Event) Event {
 				ok = true
 				return ev
 			}
+			text = scrubInlineArgSecrets(text)
 			if len(text) > maxArgBytes {
 				text = strings.ToValidUTF8(text[:maxArgBytes], "")
 				ev.Truncated = true
 			}
 			clean[i] = text
 		}
+		scrubTwoTokenSecrets(clean)
 		ev.Argv = clean
 	}
 
 	ok = true
 	return ev
+}
+
+func scrubInlineArgSecrets(s string) string {
+	s = inlineProxyAuth.ReplaceAllString(s, "proxyauth="+redactedSecret)
+	s = inlineSetenvSecret.ReplaceAllString(s, "${1}"+redactedSecret)
+	return s
+}
+
+func scrubTwoTokenSecrets(argv []string) {
+	for i := 1; i < len(argv); i++ {
+		prev := argv[i-1]
+		if _, isSecretFlag := secretValueFlags[strings.ToLower(prev)]; isSecretFlag {
+			argv[i] = redactedSecret
+			continue
+		}
+		if i >= 2 && (argv[i-2] == "--setenv" || argv[i-2] == "-e" || argv[i-2] == "--env") && secretEnvKeyPattern.MatchString(prev) {
+			argv[i] = redactedSecret
+		}
+	}
 }
 
 func cString(buf []byte) string {

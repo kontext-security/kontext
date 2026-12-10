@@ -25,6 +25,23 @@ die() {
 [ "$(id -u)" = 0 ] || die "installer must run as root" 1
 [ "$(uname -s)" = Linux ] || die "this package only runs inside the Cowork Linux VM" 1
 
+# Honor Anthropic's optional host-attached persistent state directory if present.
+EXT_STATE="${COWORK_EDR_INTEGRATION_STATE_DIR:-}"
+if [ -n "$EXT_STATE" ]; then
+    EXT_STATE=$(printf '%s' "$EXT_STATE" | sed 's:/*$::')
+    case "$EXT_STATE" in
+        ''|'/'|'/tmp'|'/tmp/'*|'/var/tmp'|'/var/tmp/'*|*'..'*|*[[:space:]]*)
+            die "invalid COWORK_EDR_INTEGRATION_STATE_DIR" 3
+            ;;
+        /*) ;;
+        *)
+            die "COWORK_EDR_INTEGRATION_STATE_DIR must be an absolute path" 3
+            ;;
+    esac
+    [ -d "$EXT_STATE" ] && [ ! -L "$EXT_STATE" ] || die "COWORK_EDR_INTEGRATION_STATE_DIR must be an existing non-symlink directory" 3
+    STATE="$EXT_STATE/kontext-cowork"
+fi
+
 raw_arch="${COWORK_VM_ARCH:-$(uname -m)}"
 case "$raw_arch" in
     arm64|aarch64)
@@ -79,6 +96,12 @@ if [ -n "${COWORK_EDR_INTEGRATION_ARGS:-}" ]; then
 else
     rm -f "$ETC/host-ref"
 fi
+
+# Record resolved persistent state dir for the systemd unit (strictly non-secret).
+printf 'KONTEXT_COWORK_STATE_DIR=%s\n' "$STATE" > "$ETC/service.env.new"
+chmod 0644 "$ETC/service.env.new"
+chown root:root "$ETC/service.env.new"
+mv -f "$ETC/service.env.new" "$ETC/service.env"
 
 # Clean up any legacy hook drop-in from earlier internal prototypes.
 rm -f "$LEGACY_HOOK"
