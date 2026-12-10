@@ -3,6 +3,7 @@ package coworksensor
 import (
 	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
 )
 
@@ -29,18 +30,21 @@ func TestLoadEnrollConfigValidation(t *testing.T) {
 		t.Fatalf("cloud_url trailing slash not trimmed: %q", cfg.CloudURL)
 	}
 
-	// Reject world/group readable file.
-	openMode := writeFile("open.json", `{"cloud_url":"https://api.staging.kontext.security","enrolment_token":"kxe_abc123"}`, 0o644)
-	if _, err := LoadEnrollConfig(openMode); err == nil {
-		t.Fatal("expected error for 0644 enroll config")
+	// Reject world/group readable file (POSIX permission bits do not apply on Windows).
+	if runtime.GOOS != "windows" {
+		openMode := writeFile("open.json", `{"cloud_url":"https://api.staging.kontext.security","enrolment_token":"kxe_abc123"}`, 0o644)
+		if _, err := LoadEnrollConfig(openMode); err == nil {
+			t.Fatal("expected error for 0644 enroll config")
+		}
 	}
 
 	// Reject symlink.
 	linkPath := filepath.Join(dir, "link.json")
 	if err := os.Symlink(valid, linkPath); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := LoadEnrollConfig(linkPath); err == nil {
+		if runtime.GOOS != "windows" {
+			t.Fatal(err)
+		}
+	} else if _, err := LoadEnrollConfig(linkPath); err == nil {
 		t.Fatal("expected error for symlink enroll config")
 	}
 
