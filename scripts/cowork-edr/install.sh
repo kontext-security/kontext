@@ -97,10 +97,16 @@ if [ -d /run/systemd/system ]; then
     systemctl daemon-reload
     systemctl enable kontext-cowork.service >/dev/null 2>&1 || true
     systemctl restart kontext-cowork.service
-    # Quick local sanity check that systemd launched the process (never waits on cloud).
-    if ! systemctl is-active --quiet kontext-cowork.service; then
+    # Quick local check that the binary launched and wrote status.txt (never waits on cloud).
+    n=0
+    while [ "$n" -lt 4 ] && [ ! -f "$RUN/status.txt" ]; do
         sleep 1
-        systemctl is-active --quiet kontext-cowork.service || die "kontext-cowork.service failed to stay active" 4
+        n=$((n + 1))
+    done
+    if ! systemctl is-active --quiet kontext-cowork.service; then
+        systemctl status kontext-cowork.service --no-pager > "$RUN/systemd-error.txt" 2>&1 || true
+        chmod 0644 "$RUN/systemd-error.txt" 2>/dev/null || true
+        die "kontext-cowork.service failed to stay active" 4
     fi
 else
     # Fallback for non-systemd Linux environments.
