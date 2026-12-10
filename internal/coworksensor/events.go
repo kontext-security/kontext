@@ -36,6 +36,7 @@ const (
 	connectCommLen    = 16
 
 	maxArgvElements = 256
+	maxArgBytes     = 16000
 )
 
 // Event represents a single scrubbed process-exec or outbound-connect record.
@@ -51,7 +52,7 @@ type Event struct {
 	Argv      []string `json:"argv,omitempty"`
 	Truncated bool     `json:"truncated,omitempty"`
 	Addr      string   `json:"addr,omitempty"`
-	Port      uint16   `json:"port,omitempty"`
+	Port      *uint16  `json:"port,omitempty"`
 	Family    string   `json:"family,omitempty"`
 }
 
@@ -130,6 +131,7 @@ func DecodeRawEvent(raw []byte, now time.Time) (Event, bool, error) {
 			return Event{}, false, nil
 		}
 
+		portVal := port
 		ev := Event{
 			TS:     ts,
 			Kind:   EventKindConnect,
@@ -138,7 +140,7 @@ func DecodeRawEvent(raw []byte, now time.Time) (Event, bool, error) {
 			UID:    binary.LittleEndian.Uint32(raw[12:16]),
 			Comm:   cString(raw[connectCommOffset : connectCommOffset+connectCommLen]),
 			Addr:   addr.String(),
-			Port:   port,
+			Port:   &portVal,
 			Family: familyName,
 		}
 		return RedactEvent(ev), true, nil
@@ -156,7 +158,9 @@ func RedactEvent(ev Event) Event {
 		if r := recover(); r != nil || !ok {
 			ev.Argv = nil
 			ev.Filename = ""
-			ev.Truncated = true
+			if ev.Kind == EventKindExec {
+				ev.Truncated = true
+			}
 		}
 	}()
 
@@ -187,6 +191,10 @@ func RedactEvent(ev Event) Event {
 				ev.Truncated = true
 				ok = true
 				return ev
+			}
+			if len(text) > maxArgBytes {
+				text = strings.ToValidUTF8(text[:maxArgBytes], "")
+				ev.Truncated = true
 			}
 			clean[i] = text
 		}

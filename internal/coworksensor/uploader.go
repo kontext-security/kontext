@@ -531,6 +531,9 @@ func (s *Shipper) postBatch(ctx context.Context, events []Event) error {
 		s.backoff = s.opts.MaxBackoff
 		s.nextRetryAt = now.Add(s.opts.MaxBackoff)
 		err := fmt.Errorf("batch rejected: unauthorized (HTTP %d)", resp.StatusCode)
+		s.opts.Status.Update(func(st *StatusSnapshot) {
+			st.LastError = err.Error()
+		})
 		fmt.Fprintf(s.opts.Log, "cowork-sensor: %v; holding off for %s\n", err, s.opts.MaxBackoff)
 		return err
 
@@ -538,6 +541,9 @@ func (s *Shipper) postBatch(ctx context.Context, events []Event) error {
 		// Permanently malformed/oversized batch: drop and account so queue never stalls.
 		s.opts.Queue.RecordDrop(uint64(len(events)))
 		err := fmt.Errorf("batch dropped: server rejected payload (HTTP %d)", resp.StatusCode)
+		s.opts.Status.Update(func(st *StatusSnapshot) {
+			st.LastError = err.Error()
+		})
 		fmt.Fprintf(s.opts.Log, "cowork-sensor: %v\n", err)
 		return err
 

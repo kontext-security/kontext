@@ -85,7 +85,8 @@ func TestShipperEnrolOnceAndReuseAcrossReboot(t *testing.T) {
 
 	// Boot 2 (simulated VM reboot): reuses persisted credentials.json, ZERO new enrol calls.
 	q2 := NewQueue(64, 10)
-	q2.Enqueue(Event{Kind: EventKindConnect, Comm: "curl", Addr: "1.1.1.1", Port: 443, Family: "ipv4"})
+	port443 := uint16(443)
+	q2.Enqueue(Event{Kind: EventKindConnect, Comm: "curl", Addr: "1.1.1.1", Port: &port443, Family: "ipv4"})
 	s2, err := NewShipper(ShipperOptions{
 		Enroll:        enroll,
 		HostRef:       "host=mac-qa-1",

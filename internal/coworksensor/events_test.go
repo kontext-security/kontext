@@ -138,7 +138,7 @@ func TestDecodeConnectIPv4AndIPv6(t *testing.T) {
 	if err != nil || !ok {
 		t.Fatalf("IPv4 decode failed: ok=%v err=%v", ok, err)
 	}
-	if ev4.Kind != EventKindConnect || ev4.Addr != "93.184.216.34" || ev4.Port != 443 || ev4.Family != "ipv4" {
+	if ev4.Kind != EventKindConnect || ev4.Addr != "93.184.216.34" || ev4.Port == nil || *ev4.Port != 443 || ev4.Family != "ipv4" {
 		t.Fatalf("unexpected IPv4 event: %+v", ev4)
 	}
 
@@ -152,7 +152,7 @@ func TestDecodeConnectIPv4AndIPv6(t *testing.T) {
 	if err != nil || !ok {
 		t.Fatalf("mapped IPv6 decode failed: ok=%v err=%v", ok, err)
 	}
-	if evMapped.Addr != "1.1.1.1" || evMapped.Family != "ipv4" || evMapped.Port != 8443 {
+	if evMapped.Addr != "1.1.1.1" || evMapped.Family != "ipv4" || evMapped.Port == nil || *evMapped.Port != 8443 {
 		t.Fatalf("unexpected mapped IPv6 event: %+v", evMapped)
 	}
 
@@ -167,7 +167,17 @@ func TestDecodeConnectIPv4AndIPv6(t *testing.T) {
 	if err != nil || !ok {
 		t.Fatalf("IPv6 decode failed: ok=%v err=%v", ok, err)
 	}
-	if ev6.Addr != "2606:4700:4700::1111" || ev6.Family != "ipv6" || ev6.Port != 53 {
+	if ev6.Addr != "2606:4700:4700::1111" || ev6.Family != "ipv6" || ev6.Port == nil || *ev6.Port != 53 {
 		t.Fatalf("unexpected IPv6 event: %+v", ev6)
+	}
+
+	// Port 0 on a non-unspecified address must still serialize port=0 (never omitted).
+	v4PortZero := buildRawConnectV4(503, 200, 1000, "ping", [4]byte{1, 1, 1, 1}, 0)
+	evZero, ok, err := DecodeRawEvent(v4PortZero, now)
+	if err != nil || !ok {
+		t.Fatalf("port-0 decode failed: ok=%v err=%v", ok, err)
+	}
+	if evZero.Port == nil || *evZero.Port != 0 {
+		t.Fatalf("expected non-nil Port=0, got %+v", evZero.Port)
 	}
 }
