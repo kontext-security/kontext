@@ -42,18 +42,18 @@ const (
 )
 
 var (
-	secretEnvKeyPattern = regexp.MustCompile(`^(?:[A-Z0-9]{1,32}_){0,6}(?:PASSWORD|PASSWD|PWD|PASS|PASSPHRASE|SECRET|TOKEN|API_KEY|APIKEY|ACCESS_KEY|PRIVATE_KEY|AUTH_KEY|CREDENTIAL|CREDENTIALS)$`)
-	inlineSetenvSecret  = regexp.MustCompile(`(--setenv\s+(?:[A-Z0-9]{1,32}_){0,6}(?:PASSWORD|PASSWD|PWD|PASS|PASSPHRASE|SECRET|TOKEN|API_KEY|APIKEY|ACCESS_KEY|PRIVATE_KEY|AUTH_KEY|CREDENTIAL|CREDENTIALS)\s+)([^\s'"\\]+|'[^']*'|"[^"]*")`)
-	inlineProxyAuth     = regexp.MustCompile(`(?i)\bproxyauth=[^,'"\s]+`)
+	secretEnvKeyPattern      = regexp.MustCompile(`^(?:[A-Z0-9]{1,32}_){0,6}(?:PASSWORD|PASSWD|PWD|PASS|PASSPHRASE|SECRET|TOKEN|API_KEY|APIKEY|ACCESS_KEY|PRIVATE_KEY|AUTH_KEY|CREDENTIAL|CREDENTIALS)$`)
+	inlineSetenvSecretPrefix = regexp.MustCompile(`(?:^|[\s&;|(])--setenv\s+(?:[A-Z0-9]{1,32}_){0,6}(?:PASSWORD|PASSWD|PWD|PASS|PASSPHRASE|SECRET|TOKEN|API_KEY|APIKEY|ACCESS_KEY|PRIVATE_KEY|AUTH_KEY|CREDENTIAL|CREDENTIALS)\s+`)
+	inlineProxyAuth          = regexp.MustCompile(`(?i)\bproxyauth=[^,'"\s]+`)
 
 	// Matches the shared payloadcapture sensitive-cli-flag vocabulary (plus passphrase,
 	// auth-token, bearer, and prefixed variants like --db-password or --proxy_password).
 	// Short flags like -p are intentionally omitted so benign commands (mkdir -p, ssh -p 2222)
 	// remain intact; program-specific short flags (mysql -p, sshpass -p, redis-cli -a) are
 	// already handled by payloadcapture.RedactValue.
-	secretFlagNamePattern  = regexp.MustCompile(`(?i)^--(?:[a-z0-9]{1,24}[-_])?(?:api[-_]?key|access[-_]?(?:key|token)|refresh[-_]?token|client[-_]?secret|auth[-_]?token|private[-_]?key|token|secret|password|passwd|pwd|pass|passphrase|credentials?|bearer)$`)
-	attachedSecretFlag     = regexp.MustCompile(`(?i)^(--(?:[a-z0-9]{1,24}[-_])?(?:api[-_]?key|access[-_]?(?:key|token)|refresh[-_]?token|client[-_]?secret|auth[-_]?token|private[-_]?key|token|secret|password|passwd|pwd|pass|passphrase|credentials?|bearer)=).+$`)
-	inlineSecretFlagAssign = regexp.MustCompile(`(?i)(--(?:[a-z0-9]{1,24}[-_])?(?:api[-_]?key|access[-_]?(?:key|token)|refresh[-_]?token|client[-_]?secret|auth[-_]?token|private[-_]?key|token|secret|password|passwd|pwd|pass|passphrase|credentials?|bearer)(?:=|\s+))([^\s&;|)"'\x60]+|"[^"]*"|'[^']*')`)
+	secretFlagNamePattern        = regexp.MustCompile(`(?i)^--(?:[a-z0-9]{1,24}[-_])?(?:api[-_]?key|access[-_]?(?:key|token)|refresh[-_]?token|client[-_]?secret|auth[-_]?token|private[-_]?key|token|secret|password|passwd|pwd|pass|passphrase|credentials?|bearer)$`)
+	attachedSecretFlag           = regexp.MustCompile(`(?i)^(--(?:[a-z0-9]{1,24}[-_])?(?:api[-_]?key|access[-_]?(?:key|token)|refresh[-_]?token|client[-_]?secret|auth[-_]?token|private[-_]?key|token|secret|password|passwd|pwd|pass|passphrase|credentials?|bearer)=).+$`)
+	inlineSecretFlagAssignPrefix = regexp.MustCompile(`(?i)(?:^|[\s&;|(])--(?:[a-z0-9]{1,24}[-_])?(?:api[-_]?key|access[-_]?(?:key|token)|refresh[-_]?token|client[-_]?secret|auth[-_]?token|private[-_]?key|token|secret|password|passwd|pwd|pass|passphrase|credentials?|bearer)(?:=|\s+)`)
 )
 
 // Event represents a single scrubbed process-exec or outbound-connect record.
@@ -226,12 +226,169 @@ func RedactEvent(ev Event) Event {
 
 func scrubInlineArgSecrets(s string) string {
 	s = inlineProxyAuth.ReplaceAllString(s, "proxyauth="+redactedSecret)
-	s = inlineSetenvSecret.ReplaceAllString(s, "${1}"+redactedSecret)
+	s = redactShellWordsAfterPrefix(s, inlineSetenvSecretPrefix)
 	if attachedSecretFlag.MatchString(s) {
 		return attachedSecretFlag.ReplaceAllString(s, "${1}"+redactedSecret)
 	}
-	s = inlineSecretFlagAssign.ReplaceAllString(s, "${1}"+redactedSecret)
+	s = redactShellWordsAfterPrefix(s, inlineSecretFlagAssignPrefix)
 	return s
+}
+
+func redactShellWordsAfterPrefix(s string, prefixRe *regexp.Regexp) string {
+	var out strings.Builder
+	pos := 0
+	for pos < len(s) {
+		loc := prefixRe.FindStringIndex(s[pos:])
+		if loc == nil {
+			out.WriteString(s[pos:])
+			break
+		}
+		prefixEnd := pos + loc[1]
+		out.WriteString(s[pos:prefixEnd])
+		wordEnd := consumeShellWord(s, prefixEnd)
+		if wordEnd > prefixEnd {
+			out.WriteString(redactedSecret)
+			pos = wordEnd
+		} else {
+			pos = prefixEnd
+		}
+	}
+	return out.String()
+}
+
+// consumeShellWord scans one complete POSIX shell word starting at start,
+// handling backslash escapes, single/double/ANSI-C quotes, concatenated quoted
+// segments, and command substitutions. Unterminated constructs consume through
+// len(s) so redaction fails closed.
+func consumeShellWord(s string, start int) int {
+	i := start
+	for i < len(s) {
+		ch := s[i]
+		switch ch {
+		case ' ', '\t', '\r', '\n', ';', '&', '|', ')', '<', '>':
+			return i
+		case '\\':
+			if i+1 < len(s) {
+				i += 2
+			} else {
+				return len(s)
+			}
+		case '\'':
+			i++
+			for i < len(s) && s[i] != '\'' {
+				i++
+			}
+			if i >= len(s) {
+				return len(s)
+			}
+			i++
+		case '"':
+			i = consumeDoubleQuoted(s, i)
+		case '`':
+			i = consumeBacktick(s, i)
+		case '$':
+			if i+1 < len(s) && s[i+1] == '\'' {
+				i += 2
+				for i < len(s) {
+					if s[i] == '\\' && i+1 < len(s) {
+						i += 2
+						continue
+					}
+					if s[i] == '\'' {
+						i++
+						break
+					}
+					i++
+				}
+			} else if i+1 < len(s) && s[i+1] == '(' {
+				i = consumeCommandSub(s, i)
+			} else {
+				i++
+			}
+		default:
+			i++
+		}
+	}
+	return i
+}
+
+func consumeDoubleQuoted(s string, start int) int {
+	i := start + 1
+	for i < len(s) {
+		switch s[i] {
+		case '\\':
+			if i+1 < len(s) {
+				i += 2
+			} else {
+				return len(s)
+			}
+		case '"':
+			return i + 1
+		case '`':
+			i = consumeBacktick(s, i)
+		case '$':
+			if i+1 < len(s) && s[i+1] == '(' {
+				i = consumeCommandSub(s, i)
+			} else {
+				i++
+			}
+		default:
+			i++
+		}
+	}
+	return len(s)
+}
+
+func consumeBacktick(s string, start int) int {
+	i := start + 1
+	for i < len(s) {
+		if s[i] == '\\' && i+1 < len(s) {
+			i += 2
+			continue
+		}
+		if s[i] == '`' {
+			return i + 1
+		}
+		i++
+	}
+	return len(s)
+}
+
+func consumeCommandSub(s string, start int) int {
+	i := start + 2
+	depth := 1
+	for i < len(s) && depth > 0 {
+		switch s[i] {
+		case '\\':
+			if i+1 < len(s) {
+				i += 2
+			} else {
+				return len(s)
+			}
+		case '\'':
+			i++
+			for i < len(s) && s[i] != '\'' {
+				i++
+			}
+			if i < len(s) {
+				i++
+			}
+		case '"':
+			i = consumeDoubleQuoted(s, i)
+		case '(':
+			depth++
+			i++
+		case ')':
+			depth--
+			i++
+		default:
+			i++
+		}
+	}
+	if depth > 0 {
+		return len(s)
+	}
+	return i
 }
 
 func scrubTwoTokenSecrets(argv []string) {

@@ -122,6 +122,18 @@ func TestDecodeExecAndScrubSecrets(t *testing.T) {
 			mustContainAny: "[REDACTED_SECRET]",
 		},
 		{
+			name:           "shell -c inline passphrase with escaped spaces and concatenated quotes",
+			argv:           []string{"sh", "-c", `gpg --passphrase first\ second --decrypt file.gpg && tool --passphrase='p1'"p \"2\" 3"\ p4 --out x`},
+			forbidden:      []string{"first", "second", "p1", "p4"},
+			mustContainAny: "--decrypt file.gpg",
+		},
+		{
+			name:           "shell -c unterminated secret quote fails closed",
+			argv:           []string{"sh", "-c", `gpg --passphrase "unterminated secret tail`},
+			forbidden:      []string{"unterminated", "secret", "tail"},
+			mustContainAny: "--passphrase [REDACTED_SECRET]",
+		},
+		{
 			name:           "benign short -p flag preserved",
 			argv:           []string{"ssh", "-p", "2222", "build.internal"},
 			mustContainAny: "2222",
