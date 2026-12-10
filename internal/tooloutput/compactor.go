@@ -72,6 +72,9 @@ type Options struct {
 	// user's.
 	Home string
 	Now  func() time.Time
+	// OnFailOpen is invoked (nil-safe) whenever compaction leaves an output
+	// unchanged because of an error (API failure, timeout, or saturation).
+	OnFailOpen func(error)
 }
 
 type Compactor struct {
@@ -83,6 +86,7 @@ type Compactor struct {
 	diagnostic diagnostic.Logger
 	home       string
 	now        func() time.Time
+	onFailOpen func(error)
 
 	live      chan struct{}
 	proxyLive chan struct{}
@@ -143,6 +147,7 @@ func New(opts Options) *Compactor {
 		diagnostic: opts.Diagnostic,
 		home:       opts.Home,
 		now:        now,
+		onFailOpen: opts.OnFailOpen,
 		live:       make(chan struct{}, maxLive),
 		proxyLive:  make(chan struct{}, maxProxyLive),
 		readBacks:  make(chan ReadBack, queueSize),
@@ -152,6 +157,12 @@ func New(opts Options) *Compactor {
 
 func (c *Compactor) on() bool {
 	return c != nil && c.client != nil && c.dir != "" && c.enabled != nil && c.enabled()
+}
+
+func (c *Compactor) reportFailOpen(err error) {
+	if c != nil && c.onFailOpen != nil {
+		c.onFailOpen(err)
+	}
 }
 
 // Offers reports whether a PostToolUse is one live compaction would take up,
@@ -181,6 +192,7 @@ func (c *Compactor) Compact(ctx context.Context, event hook.Event) map[string]an
 		defer func() { <-c.live }()
 	default:
 		c.diagnostic.Printf("tool output compaction: too many calls in flight; output left as is\n")
+		c.reportFailOpen(errors.New("tool output compaction: too many calls in flight"))
 		return nil
 	}
 	ctx, cancel := context.WithTimeout(ctx, apiWait)
@@ -331,6 +343,7 @@ func (c *Compactor) ask(ctx context.Context, request Request) (Response, string,
 	response, err := c.client.Compact(ctx, body)
 	if err != nil {
 		c.diagnostic.Printf("%v; output left as is\n", err)
+		c.reportFailOpen(err)
 		return Response{}, "", false
 	}
 	if response.Decision != DecisionReplace {

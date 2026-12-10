@@ -601,6 +601,8 @@ type Refresher struct {
 	// refresh loop that fails silently leaves payload capture degraded with
 	// no operator-visible signal, so failures must not be log-invisible.
 	Diagnostic diagnostic.Logger
+	// OnFailure is invoked (nil-safe) on each failed endpoint configuration refresh.
+	OnFailure func(error)
 
 	lastFailure string
 }
@@ -692,6 +694,9 @@ func (r *Refresher) Run(ctx context.Context) {
 }
 
 func (r *Refresher) fail(err error) error {
+	if r.OnFailure != nil {
+		r.OnFailure(err)
+	}
 	if r.Cache != nil {
 		if errors.Is(err, ErrAuthorityRejected) || errors.Is(err, ErrNoCommonVersion) {
 			err = errors.Join(err, r.Cache.rejectAuthority(err, r.now()))

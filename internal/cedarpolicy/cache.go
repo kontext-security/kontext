@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -539,6 +540,8 @@ type Refresher struct {
 	// policy with no operator-visible signal, so failures must not be
 	// log-invisible.
 	Diagnostic diagnostic.Logger
+	// OnFailure is invoked (nil-safe) on each failed policy refresh attempt.
+	OnFailure func(error)
 
 	lastFailure   string
 	catalogWarned bool
@@ -591,7 +594,10 @@ func (r *Refresher) Refresh(ctx context.Context) error {
 		return err
 	}
 	if result.State == StateUnavailable {
-		err = errors.New("cedar policy is temporarily unavailable")
+		err = httpStatusError{
+			code: http.StatusServiceUnavailable,
+			msg:  "cedar policy is temporarily unavailable",
+		}
 		r.recordFailure(err)
 		return err
 	}
@@ -727,6 +733,9 @@ func (r *Refresher) Run(ctx context.Context) {
 
 func (r *Refresher) recordFailure(err error) {
 	r.Cache.MarkFailed(err, r.now())
+	if r.OnFailure != nil {
+		r.OnFailure(err)
+	}
 	// Log once per distinct error, not once per attempt: the loop retries
 	// every minute and a repeated line per retry would drown the daemon log.
 	if message := err.Error(); message != r.lastFailure {

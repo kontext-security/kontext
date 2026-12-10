@@ -170,9 +170,20 @@ func (c *Client) Fetch(ctx context.Context, installToken, installationID, deploy
 		} else if resp.StatusCode == http.StatusServiceUnavailable {
 			expectedState = StateUnavailable
 		}
-		return decodeStateResult(body, etag, expectedState)
+		res, err := decodeStateResult(body, etag, expectedState)
+		if err != nil {
+			return FetchResult{}, httpStatusError{
+				code: resp.StatusCode,
+				msg:  err.Error(),
+				wrap: err,
+			}
+		}
+		return res, nil
 	}
-	return FetchResult{}, fmt.Errorf("cedar policy fetch: unexpected status %d", resp.StatusCode)
+	return FetchResult{}, httpStatusError{
+		code: resp.StatusCode,
+		msg:  fmt.Sprintf("cedar policy fetch: unexpected status %d", resp.StatusCode),
+	}
 }
 
 func decodeStateResult(body []byte, etag string, allowedStates ...State) (FetchResult, error) {
@@ -207,3 +218,13 @@ func parseETag(value string) string {
 func isLoopbackHost(host string) bool {
 	return host == "localhost" || host == "127.0.0.1" || host == "::1"
 }
+
+type httpStatusError struct {
+	code int
+	msg  string
+	wrap error
+}
+
+func (e httpStatusError) Error() string       { return e.msg }
+func (e httpStatusError) Unwrap() error       { return e.wrap }
+func (e httpStatusError) HTTPStatusCode() int { return e.code }

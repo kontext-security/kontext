@@ -130,6 +130,10 @@ type Options struct {
 	// HookActions returns the reconciler's report waiting to go, or nil,
 	// and a func that marks it sent once a post carrying it is accepted.
 	HookActions func() (*HookActions, func())
+	// HealthFact returns pending local endpoint health deltas (compaction
+	// fail-opens/timeouts, poll failures, flush backlog, and a closed error
+	// code), or nil when clean, plus an ack func invoked after post acceptance.
+	HealthFact func() (*EndpointHealth, func())
 }
 
 const (
@@ -158,6 +162,8 @@ type Payload struct {
 	Turns               []sqlite.TurnRecord               `json:"turns,omitempty"`
 	// hookActionsSent marks the hook report this payload carries as sent.
 	hookActionsSent func()
+	// healthSent clears the endpoint health deltas this payload carries once accepted.
+	healthSent func()
 }
 
 type Device struct {
@@ -199,6 +205,9 @@ type Device struct {
 	// after an admin acted on this device through a v7 config: a server that
 	// serves none has a strict schema without it.
 	HookActions *HookActions `json:"hook_actions,omitempty"`
+	// Health carries endpoint-local failure deltas since the previous accepted
+	// flush. Omitted when all counters are zero and no error is pending.
+	Health *EndpointHealth `json:"health,omitempty"`
 }
 
 // HooksFact is the per-flush answer to "are the Claude Code managed hooks for
@@ -411,6 +420,7 @@ func flushLedger(ctx context.Context, opts Options) error {
 		addAuthority(&payload, opts, state, now)
 		addInventory(&payload, opts)
 		addHookActions(&payload, opts)
+		addHealth(&payload, opts)
 
 		body, err := json.Marshal(payload)
 		if err != nil {
@@ -418,9 +428,9 @@ func flushLedger(ctx context.Context, opts Options) error {
 		}
 		// Authority is independently retryable. Do not skip an otherwise valid
 		// minimum ledger batch just because the optional report filled it up.
-		if limit == 1 && len(body) > MaxPayloadBytes && payload.Device != nil && (payload.Device.Authority != nil || payload.Device.HookInventory != nil || payload.Device.HookActions != nil) {
-			// The small hook report goes if it fits once the larger blocks are
-			// off; otherwise it waits for the next post too.
+		if limit == 1 && len(body) > MaxPayloadBytes && payload.Device != nil && (payload.Device.Authority != nil || payload.Device.HookInventory != nil || payload.Device.HookActions != nil || payload.Device.Health != nil) {
+			// The small hook and health reports go if they fit once the larger
+			// blocks are off; otherwise they wait for the next post too.
 			dropAuthority(&payload)
 			body, err = json.Marshal(payload)
 			if err != nil {
@@ -428,6 +438,13 @@ func flushLedger(ctx context.Context, opts Options) error {
 			}
 			if len(body) > MaxPayloadBytes && payload.Device.HookActions != nil {
 				dropHookActions(&payload)
+				body, err = json.Marshal(payload)
+				if err != nil {
+					return err
+				}
+			}
+			if len(body) > MaxPayloadBytes && payload.Device.Health != nil {
+				dropHealth(&payload)
 				body, err = json.Marshal(payload)
 				if err != nil {
 					return err
@@ -470,6 +487,7 @@ func flushLedger(ctx context.Context, opts Options) error {
 		}
 		ackInventory(opts, payload, result, now)
 		ackHookActions(payload)
+		ackHealth(payload)
 		// Before the cursor moves past this batch, so a crash re-sends it.
 		if err := recordStoredAsSent(ctx, store, &state, batch, result, pageUpdatedAfter, pageActionID); err != nil {
 			return err
@@ -549,6 +567,7 @@ func postHeartbeatIfDue(ctx context.Context, opts Options, statePath string, sta
 	addAuthority(&payload, opts, state, now)
 	addInventory(&payload, opts)
 	addHookActions(&payload, opts)
+	addHealth(&payload, opts)
 	body, err := json.Marshal(payload)
 	if err != nil {
 		return err
@@ -559,6 +578,7 @@ func postHeartbeatIfDue(ctx context.Context, opts Options, statePath string, sta
 	}
 	ackInventory(opts, payload, result, now)
 	ackHookActions(payload)
+	ackHealth(payload)
 
 	if opts.OnFlushSuccess != nil {
 		opts.OnFlushSuccess()

@@ -326,7 +326,7 @@ func TestUploadsWaitForRestartAfterCloudURLChange(t *testing.T) {
 		t.Fatalf("sent %s to the new cloud", r.URL)
 		return nil, errors.New("unreachable")
 	})}
-	err := flushManagedStream(context.Background(), DaemonOptions{StreamHTTPClient: client}, filepath.Join(dir, "guard.db"), "https://old.example", "ins_0123456789abcdefghijklmnopqrstuv", &deviceKeySource{}, nil, nil, nil, nil)
+	err := flushManagedStream(context.Background(), DaemonOptions{StreamHTTPClient: client}, filepath.Join(dir, "guard.db"), "https://old.example", "ins_0123456789abcdefghijklmnopqrstuv", &deviceKeySource{}, nil, nil, nil, nil, nil)
 	if !errors.Is(err, errCloudURLChanged) {
 		t.Fatalf("flush = %v", err)
 	}
