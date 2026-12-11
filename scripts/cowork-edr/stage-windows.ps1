@@ -117,7 +117,8 @@ if (-not [System.Uri]::TryCreate($cleanCloudUrl, [System.UriKind]::Absolute, [re
     throw "CloudUrl must be a plain https origin URL without path, query, or userinfo: $CloudUrl"
 }
 
-$token = ([System.IO.File]::ReadAllText($EnrolmentTokenFile)).Trim()
+$resolvedEnrolmentTokenFile = (Resolve-Path -LiteralPath $EnrolmentTokenFile).ProviderPath
+$token = ([System.IO.File]::ReadAllText($resolvedEnrolmentTokenFile)).Trim()
 if (-not $token) {
     throw "Enrolment token file is empty: $EnrolmentTokenFile"
 }
