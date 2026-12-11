@@ -233,7 +233,10 @@ func (c *Client) post(ctx context.Context, endpoint string, body []byte, want in
 		c.forgetToken()
 	}
 	if want != 0 && response.StatusCode != want || want == 0 && (response.StatusCode < 200 || response.StatusCode > 299) {
-		return nil, fmt.Errorf("tool output compaction: unexpected status %d", response.StatusCode)
+		return nil, httpStatusError{
+			code: response.StatusCode,
+			msg:  fmt.Sprintf("tool output compaction: unexpected status %d", response.StatusCode),
+		}
 	}
 	if len(data) > maxResponseBytes {
 		return nil, fmt.Errorf("tool output compaction: response exceeds %d bytes", maxResponseBytes)
@@ -271,3 +274,11 @@ func (c *Client) forgetToken() {
 	c.cached = ""
 	c.mu.Unlock()
 }
+
+type httpStatusError struct {
+	code int
+	msg  string
+}
+
+func (e httpStatusError) Error() string       { return e.msg }
+func (e httpStatusError) HTTPStatusCode() int { return e.code }

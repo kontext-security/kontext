@@ -64,6 +64,7 @@ func (c *Compactor) CompactProxied(ctx context.Context, out ProxyOutput) (string
 		defer func() { <-c.proxyLive }()
 	case <-ctx.Done():
 		c.diagnostic.Printf("tool output compaction: no call free before the proxy's deadline; output left as is\n")
+		c.reportFailOpen(ctx.Err())
 		return "", false
 	}
 	ctx, cancel := context.WithTimeout(ctx, apiWait)
@@ -77,6 +78,7 @@ func (c *Compactor) CompactProxied(ctx context.Context, out ProxyOutput) (string
 	}
 	if err := writePrivate(c.dir, saved, []byte(out.Text)); err != nil {
 		c.diagnostic.Printf("tool output compaction: %v; output left as is\n", err)
+		c.reportFailOpen(err)
 		return "", false
 	}
 	c.remember(out.SessionID, record{EventID: response.EventID, ToolUseID: out.CallID, Part: out.Part, Kind: KindText, At: c.now()})

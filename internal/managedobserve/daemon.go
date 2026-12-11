@@ -322,11 +322,17 @@ func RunDaemon(ctx context.Context, opts DaemonOptions) error {
 	if err != nil {
 		return fmt.Errorf("configure codex route reports: %w", err)
 	}
+	endpointHealth := managedstream.NewHealthTracker()
 	compactor := tooloutput.New(tooloutput.Options{
 		Client:     compactionClient,
 		Enabled:    func() bool { return endpointConfigCache.Current().Config.ToolOutputCompactionEnabled() },
 		Dir:        tooloutput.DefaultDirForDB(dbPath),
 		Diagnostic: opts.Diagnostic,
+		OnFailOpen: func(err error) {
+			if ctx.Err() == nil && !errors.Is(err, context.Canceled) {
+				endpointHealth.RecordCompactionFailOpen(err)
+			}
+		},
 	})
 
 	// The browser extension's records wait here until the cloud has them.
@@ -506,9 +512,14 @@ func RunDaemon(ctx context.Context, opts DaemonOptions) error {
 			default:
 			}
 		},
-		Client:         cedarClient,
-		Cache:          cedarCache,
-		Diagnostic:     opts.Diagnostic,
+		Client:     cedarClient,
+		Cache:      cedarCache,
+		Diagnostic: opts.Diagnostic,
+		OnFailure: func(err error) {
+			if policyCtx.Err() == nil && !errors.Is(err, context.Canceled) && !errors.Is(err, errCloudURLChanged) {
+				endpointHealth.RecordPolicyPollFailure(err)
+			}
+		},
 		TokenSource:    installTokenSource,
 		InstallationID: installationState.InstallationID,
 		Interval:       opts.PolicyRefreshInterval,
@@ -573,9 +584,14 @@ func RunDaemon(ctx context.Context, opts DaemonOptions) error {
 		}
 	}
 	endpointConfigRefresher := endpointconfig.Refresher{
-		Client:         endpointConfigClient,
-		Cache:          endpointConfigCache,
-		Diagnostic:     opts.Diagnostic,
+		Client:     endpointConfigClient,
+		Cache:      endpointConfigCache,
+		Diagnostic: opts.Diagnostic,
+		OnFailure: func(err error) {
+			if policyCtx.Err() == nil && !errors.Is(err, context.Canceled) && !errors.Is(err, errCloudURLChanged) {
+				endpointHealth.RecordConfigPollFailure(err)
+			}
+		},
 		TokenSource:    installTokenSource,
 		InstallationID: installationState.InstallationID,
 		Interval:       opts.EndpointConfigRefreshInterval,
@@ -752,7 +768,7 @@ func RunDaemon(ctx context.Context, opts DaemonOptions) error {
 				return
 			}
 		}
-		streamErr <- runManagedStream(streamCtx, opts, dbPath, startupCloudURL, installationState.InstallationID, inventoryHolder, authorityHolder, hookHolder, enrolment.afterAcceptedPost, turn)
+		streamErr <- runManagedStream(streamCtx, opts, dbPath, startupCloudURL, installationState.InstallationID, inventoryHolder, authorityHolder, hookHolder, endpointHealth, enrolment.afterAcceptedPost, turn)
 	}()
 	defer func() {
 		stopPolicyRefresh()
@@ -1253,7 +1269,7 @@ func (s *deviceKeySource) derive(ctx context.Context, cloudURL, token, installat
 	s.resolved = true
 }
 
-func runManagedStream(ctx context.Context, opts DaemonOptions, dbPath, startupCloudURL, installationID string, inventoryHolder *agentInventoryHolder, authorityHolder *authorityHolder, hookHolder *hookHolder, afterAcceptedPost func(), turn *turnEnd) error {
+func runManagedStream(ctx context.Context, opts DaemonOptions, dbPath, startupCloudURL, installationID string, inventoryHolder *agentInventoryHolder, authorityHolder *authorityHolder, hookHolder *hookHolder, endpointHealth *managedstream.HealthTracker, afterAcceptedPost func(), turn *turnEnd) error {
 	interval := opts.StreamInterval
 	if interval == 0 {
 		interval = managedstream.DefaultIntervalFromEnv()
@@ -1264,11 +1280,14 @@ func runManagedStream(ctx context.Context, opts DaemonOptions, dbPath, startupCl
 	}}
 	var consecutiveAuthFailures, consecutiveFlushFailures int
 	flush := func() {
-		err := flushManagedStream(ctx, opts, dbPath, startupCloudURL, installationID, deviceKeys, inventoryHolder, authorityHolder, hookHolder, afterAcceptedPost)
+		err := flushManagedStream(ctx, opts, dbPath, startupCloudURL, installationID, deviceKeys, inventoryHolder, authorityHolder, hookHolder, endpointHealth, afterAcceptedPost)
 		if err == nil {
 			consecutiveAuthFailures = 0
 			consecutiveFlushFailures = 0
 			return
+		}
+		if endpointHealth != nil && ctx.Err() == nil && !errors.Is(err, context.Canceled) && !errors.Is(err, errCloudURLChanged) {
+			endpointHealth.RecordFlushFailure(err, time.Now().UTC())
 		}
 		opts.Diagnostic.Printf("managed stream flush: %v\n", err)
 		status, ok := managedstream.AuthFailureStatus(err)
@@ -1308,7 +1327,7 @@ func runManagedStream(ctx context.Context, opts DaemonOptions, dbPath, startupCl
 	}
 }
 
-func flushManagedStream(ctx context.Context, opts DaemonOptions, dbPath, startupCloudURL, installationID string, deviceKeys *deviceKeySource, inventoryHolder *agentInventoryHolder, authorityHolder *authorityHolder, hookHolder *hookHolder, afterAcceptedPost func()) error {
+func flushManagedStream(ctx context.Context, opts DaemonOptions, dbPath, startupCloudURL, installationID string, deviceKeys *deviceKeySource, inventoryHolder *agentInventoryHolder, authorityHolder *authorityHolder, hookHolder *hookHolder, endpointHealth *managedstream.HealthTracker, afterAcceptedPost func()) error {
 	loadedConfig, installToken, err := loadManagedConfig(ctx)
 	if err != nil {
 		return fmt.Errorf("managed stream config reload: %w", err)
@@ -1351,6 +1370,12 @@ func flushManagedStream(ctx context.Context, opts DaemonOptions, dbPath, startup
 		HookKeyTag:           hookHolder.currentKeyTag,
 		HookActions: func() (*managedstream.HookActions, func()) {
 			return hookHolder.hookActions(installToken)
+		},
+		HealthFact: func() (*managedstream.EndpointHealth, func()) {
+			if endpointHealth == nil {
+				return nil, nil
+			}
+			return endpointHealth.Snapshot()
 		},
 		DeviceKey:  func() string { return deviceKey },
 		HTTPClient: opts.StreamHTTPClient,

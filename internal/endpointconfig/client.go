@@ -138,7 +138,11 @@ func (c *Client) fetch(ctx context.Context, version int, installToken, installat
 	}
 	defer response.Body.Close()
 	if response.StatusCode == http.StatusUnauthorized || response.StatusCode == http.StatusForbidden {
-		return FetchResult{}, fmt.Errorf("%w: status %d", ErrAuthorityRejected, response.StatusCode)
+		return FetchResult{}, httpStatusError{
+			code: response.StatusCode,
+			msg:  fmt.Sprintf("%s: status %d", ErrAuthorityRejected, response.StatusCode),
+			wrap: ErrAuthorityRejected,
+		}
 	}
 	etag := parseETag(response.Header.Get("ETag"))
 	if response.StatusCode == http.StatusNotModified {
@@ -155,11 +159,18 @@ func (c *Client) fetch(ctx context.Context, version int, installToken, installat
 		data, _ := io.ReadAll(io.LimitReader(response.Body, MaxResponseBytes+1))
 		if json.Unmarshal(data, &refused) == nil && refused.Code == "unsupported_version" {
 			if version == FallbackResponseVersion {
-				return FetchResult{}, ErrNoCommonVersion
+				return FetchResult{}, httpStatusError{
+					code: response.StatusCode,
+					msg:  ErrNoCommonVersion.Error(),
+					wrap: ErrNoCommonVersion,
+				}
 			}
 			return FetchResult{}, errUnsupportedVersion
 		}
-		return FetchResult{}, fmt.Errorf("endpoint configuration fetch: unexpected status %d", response.StatusCode)
+		return FetchResult{}, httpStatusError{
+			code: response.StatusCode,
+			msg:  fmt.Sprintf("endpoint configuration fetch: unexpected status %d", response.StatusCode),
+		}
 	}
 	if response.StatusCode == http.StatusNotFound {
 		// The cloud's own answer that this installation isn't the token's
@@ -170,13 +181,23 @@ func (c *Client) fetch(ctx context.Context, version int, installToken, installat
 		}
 		data, _ := io.ReadAll(io.LimitReader(response.Body, MaxResponseBytes+1))
 		if json.Unmarshal(data, &missing) == nil && missing.Code == "installation_not_found" {
-			return FetchResult{}, fmt.Errorf("%w: installation_not_found", ErrAuthorityRejected)
+			return FetchResult{}, httpStatusError{
+				code: response.StatusCode,
+				msg:  fmt.Sprintf("%s: installation_not_found", ErrAuthorityRejected),
+				wrap: ErrAuthorityRejected,
+			}
 		}
-		return FetchResult{}, fmt.Errorf("endpoint configuration fetch: unexpected status %d", response.StatusCode)
+		return FetchResult{}, httpStatusError{
+			code: response.StatusCode,
+			msg:  fmt.Sprintf("endpoint configuration fetch: unexpected status %d", response.StatusCode),
+		}
 	}
 	if response.StatusCode != http.StatusOK {
 		_, _ = io.Copy(io.Discard, io.LimitReader(response.Body, MaxResponseBytes+1))
-		return FetchResult{}, fmt.Errorf("endpoint configuration fetch: unexpected status %d", response.StatusCode)
+		return FetchResult{}, httpStatusError{
+			code: response.StatusCode,
+			msg:  fmt.Sprintf("endpoint configuration fetch: unexpected status %d", response.StatusCode),
+		}
 	}
 	var decoded Response
 	if err := decodeStrict(response.Body, &decoded); err != nil {
@@ -215,3 +236,13 @@ func parseETag(value string) string {
 func isLoopbackHost(host string) bool {
 	return host == "localhost" || host == "127.0.0.1" || host == "::1"
 }
+
+type httpStatusError struct {
+	code int
+	msg  string
+	wrap error
+}
+
+func (e httpStatusError) Error() string       { return e.msg }
+func (e httpStatusError) Unwrap() error       { return e.wrap }
+func (e httpStatusError) HTTPStatusCode() int { return e.code }

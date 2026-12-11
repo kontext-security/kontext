@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -539,6 +540,8 @@ type Refresher struct {
 	// policy with no operator-visible signal, so failures must not be
 	// log-invisible.
 	Diagnostic diagnostic.Logger
+	// OnFailure is invoked (nil-safe) on each failed policy refresh attempt.
+	OnFailure func(error)
 
 	lastFailure   string
 	catalogWarned bool
@@ -591,7 +594,10 @@ func (r *Refresher) Refresh(ctx context.Context) error {
 		return err
 	}
 	if result.State == StateUnavailable {
-		err = errors.New("cedar policy is temporarily unavailable")
+		err = httpStatusError{
+			code: http.StatusServiceUnavailable,
+			msg:  "cedar policy is temporarily unavailable",
+		}
 		r.recordFailure(err)
 		return err
 	}
@@ -611,7 +617,12 @@ func (r *Refresher) Refresh(ctx context.Context) error {
 	if err := r.Cache.Apply(result, r.now()); err != nil {
 		if result.State == StateUnauthorized && holdsPolicy {
 			// The drop didn't land, so this 401 kept the policy after all.
-			err = fmt.Errorf("%w: could not save the drop: %w", errUnauthorizedHeld, err)
+			wrapped := fmt.Errorf("%w: could not save the drop: %w", errUnauthorizedHeld, err)
+			err = httpStatusError{
+				code: http.StatusUnauthorized,
+				msg:  wrapped.Error(),
+				wrap: wrapped,
+			}
 		}
 		r.recordFailure(err)
 		return err
@@ -641,7 +652,12 @@ func (r *Refresher) holdUnauthorized() error {
 	if count >= unauthorizedThreshold {
 		return nil
 	}
-	return fmt.Errorf("%w: %d of %d in a row before enforcement stops", errUnauthorizedHeld, count, unauthorizedThreshold)
+	wrapped := fmt.Errorf("%w: %d of %d in a row before enforcement stops", errUnauthorizedHeld, count, unauthorizedThreshold)
+	return httpStatusError{
+		code: http.StatusUnauthorized,
+		msg:  wrapped.Error(),
+		wrap: wrapped,
+	}
 }
 
 // warnCatalogMismatch logs once per skew episode that the fetched policy was
@@ -727,6 +743,9 @@ func (r *Refresher) Run(ctx context.Context) {
 
 func (r *Refresher) recordFailure(err error) {
 	r.Cache.MarkFailed(err, r.now())
+	if r.OnFailure != nil {
+		r.OnFailure(err)
+	}
 	// Log once per distinct error, not once per attempt: the loop retries
 	// every minute and a repeated line per retry would drown the daemon log.
 	if message := err.Error(); message != r.lastFailure {
