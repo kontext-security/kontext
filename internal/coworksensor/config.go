@@ -26,8 +26,8 @@ const (
 	installIDFileName   = "installation-id"
 )
 
-// Anthropic Partner Guide §3.3(9) allowed characters for install args.
-var hostRefPattern = regexp.MustCompile(`^[A-Za-z0-9._:=,-]{1,256}$`)
+// Anthropic Partner Guide §3.3(9a): 1..256 chars, starting with a letter or digit.
+var hostRefPattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._:=,-]{0,255}$`)
 
 // EnrollConfig is loaded once at startup from /etc/kontext-cowork/enroll.json
 // (copied by install.sh from COWORK_EDR_INTEGRATION_CONFIG_FILE).
