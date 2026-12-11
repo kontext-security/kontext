@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"net/http"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -60,5 +62,39 @@ func TestCompactorOnFailOpenReportsStatusAndTimeout(t *testing.T) {
 	}
 	if len(seen) != 2 || !errors.Is(seen[1], context.DeadlineExceeded) {
 		t.Fatalf("expected second OnFailOpen to wrap context.DeadlineExceeded, got %v", seen)
+	}
+
+	// Local save error (writePrivate failure when save dir is actually a file) also reports fail-open.
+	blockingFile := filepath.Join(t.TempDir(), "not-a-dir")
+	if err := os.WriteFile(blockingFile, []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	shortText := "short compacted output"
+	okAPI := newFakeAPI(t, func(Request) (int, any) {
+		return http.StatusOK, Response{
+			Decision: DecisionReplace,
+			EventID:  testEventID,
+			Text:     &shortText,
+		}
+	})
+	okClient, err := NewClient(okAPI.server.URL, "ins_test", func(context.Context) (string, error) {
+		return "install-token", nil
+	}, okAPI.server.Client())
+	if err != nil {
+		t.Fatal(err)
+	}
+	var localSeen []error
+	localCompactor := New(Options{
+		Client:     okClient,
+		Enabled:    func() bool { return true },
+		Dir:        blockingFile,
+		OnFailOpen: func(err error) { localSeen = append(localSeen, err) },
+	})
+	event.ToolUseID = "toolu_03WriteErr"
+	if got := localCompactor.Compact(context.Background(), event); got != nil {
+		t.Fatalf("expected fail-open nil when writePrivate fails, got %v", got)
+	}
+	if len(localSeen) != 1 {
+		t.Fatalf("expected 1 OnFailOpen callback on writePrivate failure, got %d", len(localSeen))
 	}
 }

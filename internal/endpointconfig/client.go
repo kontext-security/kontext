@@ -159,7 +159,11 @@ func (c *Client) fetch(ctx context.Context, version int, installToken, installat
 		data, _ := io.ReadAll(io.LimitReader(response.Body, MaxResponseBytes+1))
 		if json.Unmarshal(data, &refused) == nil && refused.Code == "unsupported_version" {
 			if version == FallbackResponseVersion {
-				return FetchResult{}, ErrNoCommonVersion
+				return FetchResult{}, httpStatusError{
+					code: response.StatusCode,
+					msg:  ErrNoCommonVersion.Error(),
+					wrap: ErrNoCommonVersion,
+				}
 			}
 			return FetchResult{}, errUnsupportedVersion
 		}

@@ -50,4 +50,30 @@ func TestRefresherOnFailureReportsHTTPStatusAndPreservesAuthorityError(t *testin
 			t.Fatalf("callback[%d] = %v, want HTTPStatusCode %d", i, seen[i], want)
 		}
 	}
+
+	// Double 406 unsupported_version preserves both ErrNoCommonVersion and HTTPStatusCode 406.
+	v406Server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusNotAcceptable)
+		_, _ = w.Write([]byte(`{"code":"unsupported_version"}`))
+	}))
+	t.Cleanup(v406Server.Close)
+	v406Client, err := NewClient(v406Server.URL, v406Server.Client())
+	if err != nil {
+		t.Fatal(err)
+	}
+	var seen406 error
+	v406Refresher := Refresher{
+		Client:         v406Client,
+		Cache:          NewCache(filepath.Join(t.TempDir(), "config-406.json")),
+		TokenSource:    func(context.Context) (string, error) { return "test-token", nil },
+		InstallationID: "ins_0123456789abcdefghijklmnopqrstuv",
+		OnFailure:      func(err error) { seen406 = err },
+	}
+	if err := v406Refresher.Refresh(context.Background()); !errors.Is(err, ErrNoCommonVersion) {
+		t.Fatalf("expected ErrNoCommonVersion on double 406, got %v", err)
+	}
+	var status406 interface{ HTTPStatusCode() int }
+	if !errors.As(seen406, &status406) || status406.HTTPStatusCode() != http.StatusNotAcceptable {
+		t.Fatalf("406 callback = %v, want HTTPStatusCode 406", seen406)
+	}
 }

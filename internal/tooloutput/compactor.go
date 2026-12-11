@@ -231,6 +231,7 @@ func (c *Compactor) Compact(ctx context.Context, event hook.Event) map[string]an
 		// The full output must be readable before the agent is told where.
 		if err := writePrivate(c.dir, saved, []byte(out.text)); err != nil {
 			c.diagnostic.Printf("tool output compaction: %v; output left as is\n", err)
+			c.reportFailOpen(err)
 			return nil
 		}
 	} else {
@@ -352,6 +353,7 @@ func (c *Compactor) ask(ctx context.Context, request Request) (Response, string,
 	text, err := found.reveal(*response.Text, size)
 	if err != nil {
 		c.diagnostic.Printf("tool output compaction: %v; output left as is\n", err)
+		c.reportFailOpen(err)
 		return Response{}, "", false
 	}
 	return response, text, true

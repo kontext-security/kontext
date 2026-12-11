@@ -78,6 +78,7 @@ func (c *Compactor) CompactProxied(ctx context.Context, out ProxyOutput) (string
 	}
 	if err := writePrivate(c.dir, saved, []byte(out.Text)); err != nil {
 		c.diagnostic.Printf("tool output compaction: %v; output left as is\n", err)
+		c.reportFailOpen(err)
 		return "", false
 	}
 	c.remember(out.SessionID, record{EventID: response.EventID, ToolUseID: out.CallID, Part: out.Part, Kind: KindText, At: c.now()})

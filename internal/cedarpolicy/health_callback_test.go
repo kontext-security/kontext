@@ -51,4 +51,14 @@ func TestRefresherOnFailureReportsHTTPStatus(t *testing.T) {
 			t.Fatalf("callback[%d] = %v, want HTTPStatusCode %d", i, seen[i], want)
 		}
 	}
+
+	// Held 401 keeps both errUnauthorizedHeld unwrap and HTTPStatusCode 401.
+	heldErr := refresher.holdUnauthorized()
+	if !errors.Is(heldErr, errUnauthorizedHeld) {
+		t.Fatalf("holdUnauthorized() = %v, want errUnauthorizedHeld", heldErr)
+	}
+	var status401 interface{ HTTPStatusCode() int }
+	if !errors.As(heldErr, &status401) || status401.HTTPStatusCode() != http.StatusUnauthorized {
+		t.Fatalf("holdUnauthorized() = %v, want HTTPStatusCode 401", heldErr)
+	}
 }
