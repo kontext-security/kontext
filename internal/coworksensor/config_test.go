@@ -80,13 +80,15 @@ func TestLoadHostRefCharset(t *testing.T) {
 		t.Fatalf("valid host_ref: got (%q, %v)", ref, err)
 	}
 
-	// '@' is explicitly rejected by Anthropic Partner Guide §3.3(9).
-	badPath := filepath.Join(dir, "bad-ref")
-	if err := os.WriteFile(badPath, []byte("user@example.com\n"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := LoadHostRef(badPath); err == nil {
-		t.Fatal("expected error for '@' in host_ref")
+	// '@' and non-alphanumeric leading chars are rejected by Anthropic Partner Guide §3.3(9a).
+	for _, bad := range []string{"user@example.com\n", "-leading-dash\n", ".leading-dot\n"} {
+		badPath := filepath.Join(dir, "bad-ref")
+		if err := os.WriteFile(badPath, []byte(bad), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := LoadHostRef(badPath); err == nil {
+			t.Fatalf("expected error for invalid host_ref %q", bad)
+		}
 	}
 }
 

@@ -126,8 +126,8 @@ if ($token -match '\s') {
 }
 
 $cleanHostRef = $HostRef.Trim()
-if ($cleanHostRef -and ($cleanHostRef -notmatch '^[A-Za-z0-9._:=,-]{1,256}$')) {
-    throw "HostRef contains characters outside Anthropic §3.3(9) allowed charset [A-Za-z0-9._:=,-]: $cleanHostRef"
+if ($cleanHostRef -and ($cleanHostRef -notmatch '^[A-Za-z0-9][A-Za-z0-9._:=,-]{0,255}$')) {
+    throw "HostRef violates Anthropic §3.3(9a) format (must start with a letter or digit and use only [A-Za-z0-9._:=,-], max 256 chars): $cleanHostRef"
 }
 
 # Build compact coworkEDRIntegrationConfig JSON (<= 32,768 UTF-8 bytes per §3.9).

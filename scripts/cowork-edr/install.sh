@@ -119,16 +119,29 @@ if [ -d /run/systemd/system ]; then
     install -m 0644 -o root -g root "$HERE/kontext-cowork.service" "$UNIT_PATH"
     systemctl daemon-reload
     systemctl enable kontext-cowork.service >/dev/null 2>&1 || true
-    systemctl restart kontext-cowork.service
+    restart_ok=1
+    systemctl restart kontext-cowork.service || restart_ok=0
     # Quick local check that the binary launched and wrote status.txt (never waits on cloud).
     n=0
-    while [ "$n" -lt 4 ] && [ ! -f "$RUN/status.txt" ]; do
+    while [ "$restart_ok" = 1 ] && [ "$n" -lt 4 ] && [ ! -f "$RUN/status.txt" ]; do
         sleep 1
         n=$((n + 1))
     done
-    if ! systemctl is-active --quiet kontext-cowork.service; then
-        systemctl status kontext-cowork.service --no-pager > "$RUN/systemd-error.txt" 2>&1 || true
-        chmod 0644 "$RUN/systemd-error.txt" 2>/dev/null || true
+    if [ "$restart_ok" != 1 ] || ! systemctl is-active --quiet kontext-cowork.service; then
+        # Emit non-secret diagnostics to stderr so Claude captures the last 4 KB
+        # in cowork-edr-integration.txt per Anthropic Partner Guide §4.9(e).
+        # Read status.txt as the unprivileged sensor user so a symlink cannot read
+        # root-only files like /etc/kontext-cowork/enroll.json.
+        if [ -f "$RUN/status.txt" ] && [ ! -L "$RUN/status.txt" ]; then
+            echo "--- sensor status.txt ---" >&2
+            if command -v runuser >/dev/null 2>&1; then
+                runuser -u "$SENSOR_USER" -- head -c 2048 "$RUN/status.txt" >&2 || true
+            else
+                su -s /bin/sh "$SENSOR_USER" -c 'head -c 2048 /run/kontext-cowork/status.txt' >&2 || true
+            fi
+        fi
+        echo "--- systemctl status kontext-cowork.service ---" >&2
+        systemctl status kontext-cowork.service --no-pager --lines=20 >&2 || true
         die "kontext-cowork.service failed to stay active" 4
     fi
 else
@@ -157,8 +170,15 @@ else
         --state-dir "$STATE" \
         --user "$SENSOR_USER" \
         >> "$LOG_FILE" 2>&1 < /dev/null &
-    printf '%s\n' "$!" > "$ETC/sensor.pid"
+    sensor_pid=$!
+    printf '%s\n' "$sensor_pid" > "$ETC/sensor.pid"
     chmod 0644 "$ETC/sensor.pid"
+    sleep 1
+    if ! kill -0 "$sensor_pid" 2>/dev/null; then
+        echo "--- sensor.log (last 20 lines) ---" >&2
+        tail -n 20 "$LOG_FILE" >&2 || true
+        die "kontext-cowork-sensor exited immediately after launch" 4
+    fi
 fi
 
 echo "Kontext Cowork EDR sensor installed ($ARCH)"

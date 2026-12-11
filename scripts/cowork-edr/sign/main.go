@@ -31,7 +31,11 @@ import (
 	"github.com/ProtonMail/go-crypto/openpgp/packet"
 )
 
-const fingerprint = "BBBDFE996C02A0E482F116A6DE2037B4E5CF93B9"
+const (
+	fingerprint    = "BBBDFE996C02A0E482F116A6DE2037B4E5CF93B9"
+	defaultSigDays = 180
+	maxSigDays     = 730 // Anthropic Partner Guide §3.4 item 7 cap (2 years = 730 days)
+)
 
 type kmsSigner struct {
 	public  *ecdsa.PublicKey
@@ -113,10 +117,52 @@ func (s kmsSigner) Sign(_ io.Reader, digest []byte, opts crypto.SignerOpts) ([]b
 	return signature, nil
 }
 
-func signArchive(entity *openpgp.Entity, signer crypto.Signer, archive []byte) ([]byte, error) {
-	lifetime := uint32(30 * 24 * 60 * 60)
+func keyExpiry(entity *openpgp.Entity) (time.Time, bool) {
+	var earliest time.Time
+	var found bool
+	for _, ident := range entity.Identities {
+		if ident == nil || ident.SelfSignature == nil || ident.SelfSignature.KeyLifetimeSecs == nil {
+			continue
+		}
+		secs := *ident.SelfSignature.KeyLifetimeSecs
+		if secs == 0 {
+			continue
+		}
+		exp := entity.PrimaryKey.CreationTime.Add(time.Duration(secs) * time.Second)
+		if !found || exp.Before(earliest) {
+			earliest = exp
+			found = true
+		}
+	}
+	return earliest, found
+}
+
+func resolveSigLifetimeSecs(entity *openpgp.Entity, sigDays int, now time.Time) (uint32, error) {
+	if sigDays < 1 || sigDays > maxSigDays {
+		return 0, fmt.Errorf("sig-days must be between 1 and %d (got %d)", maxSigDays, sigDays)
+	}
+	lifetime := uint32(sigDays * 24 * 60 * 60)
+	if exp, ok := keyExpiry(entity); ok {
+		if !now.Before(exp) {
+			return 0, fmt.Errorf("signing key expired at %s", exp.UTC().Format(time.RFC3339))
+		}
+		sigExp := now.Add(time.Duration(lifetime) * time.Second)
+		if !sigExp.Before(exp) {
+			maxDays := int(exp.Sub(now).Hours() / 24)
+			return 0, fmt.Errorf("signature expiry (%s) must be earlier than signing key expiry (%s); reduce -sig-days (at most %d days remaining)", sigExp.UTC().Format(time.RFC3339), exp.UTC().Format(time.RFC3339), maxDays)
+		}
+	}
+	return lifetime, nil
+}
+
+func signArchive(entity *openpgp.Entity, signer crypto.Signer, archive []byte, sigDays int) ([]byte, error) {
+	now := time.Now().UTC()
+	lifetime, err := resolveSigLifetimeSecs(entity, sigDays, now)
+	if err != nil {
+		return nil, err
+	}
 	id := entity.PrimaryKey.KeyId
-	sig := &packet.Signature{Version: 4, SigType: packet.SigTypeBinary, PubKeyAlgo: packet.PubKeyAlgoECDSA, Hash: crypto.SHA256, CreationTime: time.Now(), IssuerKeyId: &id, IssuerKeyVersion: 4, IssuerFingerprint: entity.PrimaryKey.Fingerprint, SigLifetimeSecs: &lifetime}
+	sig := &packet.Signature{Version: 4, SigType: packet.SigTypeBinary, PubKeyAlgo: packet.PubKeyAlgoECDSA, Hash: crypto.SHA256, CreationTime: now, IssuerKeyId: &id, IssuerKeyVersion: 4, IssuerFingerprint: entity.PrimaryKey.Fingerprint, SigLifetimeSecs: &lifetime}
 	h := crypto.SHA256.New()
 	_, _ = h.Write(archive)
 	key := &packet.PrivateKey{PublicKey: *entity.PrimaryKey, PrivateKey: signer}
@@ -141,6 +187,7 @@ func run() error {
 	publicPath := flag.String("public-key", "", "approved OpenPGP public key")
 	version := flag.String("key-version", "1", "existing enabled KMS key version")
 	account := flag.String("account", "", "gcloud account for KMS signing (defaults to active gcloud account)")
+	sigDays := flag.Int("sig-days", defaultSigDays, "signature validity in days (1..730, must end before key expiry)")
 	flag.Parse()
 	if *archivePath == "" || *publicPath == "" {
 		return errors.New("--archive and --public-key are required")
@@ -185,14 +232,14 @@ func run() error {
 	if err != nil {
 		return err
 	}
-	sig, err := signArchive(entity, kmsSigner{public: public, version: *version, account: *account}, archive)
+	sig, err := signArchive(entity, kmsSigner{public: public, version: *version, account: *account}, archive, *sigDays)
 	if err != nil {
 		return err
 	}
 	if err := os.WriteFile(*archivePath+".sig", sig, 0600); err != nil {
 		return err
 	}
-	fmt.Printf("Signed and verified %s.sig with %s (30-day validity)\n", *archivePath, fingerprint)
+	fmt.Printf("Signed and verified %s.sig with %s (%d-day validity)\n", *archivePath, fingerprint, *sigDays)
 	return nil
 }
 func main() {
