@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"os"
 	"regexp"
+	"runtime"
 	"strings"
 	"sync"
 	"time"
@@ -1180,11 +1181,20 @@ func sessionRuntimeKind() string {
 const deviceKeyPingTimeout = 10 * time.Second
 
 // Test seams (repo convention, cf. updater.go's runCommand) so device-key
-// resolution never touches this machine's ioreg or a hosted backend.
+// resolution never touches this machine's ioreg or a hosted backend, and a
+// test on any system can stand in for a hosted VM.
 var (
 	platformUUIDFn  = deviceid.PlatformUUID
 	workspacePingFn = ledgerping.Ping
+	hostGOOS        = runtime.GOOS
 )
+
+// hostedSurface is the kind of session Claude hosts that this daemon runs
+// in, or false on a machine. The plugin's hook starts the daemon there, so
+// the daemon has Claude's environment and tells the session as the hook did.
+func hostedSurface() (string, bool) {
+	return claudeenv.HostedSurface(os.Getenv, hostGOOS)
+}
 
 // deviceKeySource resolves the device reconciliation key and caches it per
 // config identity. Confined to the managed-stream goroutine, so no locking.
@@ -1216,6 +1226,9 @@ type deviceKeySource struct {
 // the network coming up, and even the local ioreg read can fail transiently
 // under resource pressure — so nothing short of the kill switch disables
 // reporting for the daemon's lifetime.
+//
+// On a machine the key is the hardware's. In a session Claude hosts there is
+// no hardware to name, and the key is the person's for that kind of session.
 func (s *deviceKeySource) resolve(ctx context.Context, cloudURL, token, installationID string, client *http.Client, diag diagnostic.Logger) string {
 	// The kill switch stops the device key only; K_dev is never sent, so a
 	// hook scan may still need the derivation.
@@ -1241,10 +1254,21 @@ func (s *deviceKeySource) resolve(ctx context.Context, cloudURL, token, installa
 
 func (s *deviceKeySource) derive(ctx context.Context, cloudURL, token, installationID string, client *http.Client, diag diagnostic.Logger) {
 	s.key, s.resolved = "", false
-	uuid, err := platformUUIDFn(ctx)
-	if err != nil {
-		diag.Printf("device key: %v\n", err)
-		return
+	surface, hosted := hostedSurface()
+	var uuid, account string
+	if hosted {
+		// Every such session is a new VM with a new installation id and no
+		// hardware id. Who runs it is all that lasts from one to the next.
+		if account = claudeAccountID(); account == "" {
+			diag.Printf("device key: this %s session names no Claude account\n", surface)
+			return
+		}
+	} else {
+		var err error
+		if uuid, err = platformUUIDFn(ctx); err != nil {
+			diag.Printf("device key: %v\n", err)
+			return
+		}
 	}
 	pingCtx, cancel := context.WithTimeout(ctx, deviceKeyPingTimeout)
 	defer cancel()
@@ -1253,12 +1277,19 @@ func (s *deviceKeySource) derive(ctx context.Context, cloudURL, token, installat
 		diag.Printf("device key: workspace ping: %v\n", err)
 		return
 	}
-	key, err := deviceid.Key(uuid, ping.OrganizationID)
+	var key string
+	if hosted {
+		key, err = deviceid.HostedSessionKey(account, surface, ping.OrganizationID)
+	} else {
+		key, err = deviceid.Key(uuid, ping.OrganizationID)
+	}
 	if err != nil {
 		diag.Printf("device key: %v\n", err)
 		return
 	}
-	if s.hooks != nil {
+	// K_dev is a secret of the machine. A hosted session has none: its
+	// account id is sent to the hosted API, so nothing from it may key hooks.
+	if s.hooks != nil && !hosted {
 		if hookKey, err := deviceid.HookInventoryKey(uuid, ping.OrganizationID); err == nil {
 			s.hooks.set(hookKey, token)
 		}
