@@ -1,5 +1,20 @@
 # Changelog
 
+## [1.27.0](https://github.com/kontext-security/kontext/compare/v1.26.0...v1.27.0) (2026-12-12)
+
+
+### Features
+
+* **cowork-edr:** slim single-process eBPF VM sensor and dual-arch signed packager ([#829](https://github.com/kontext-security/kontext/issues/829)) ([8e632d9](https://github.com/kontext-security/kontext/commit/8e632d9bc0777eeadf2a7ebf26bcd45d02d1d82c))
+* **managedstream:** report endpoint-local health counters on device.health ([#832](https://github.com/kontext-security/kontext/issues/832)) ([8c1b755](https://github.com/kontext-security/kontext/commit/8c1b7557953462ba9ba7b1adac8cad5a21f5411a))
+
+
+### Bug Fixes
+
+* **cowork-edr:** align sig expiry (180d + key bound), args format, and stderr diagnostics with Partner Guide v1.10 ([#834](https://github.com/kontext-security/kontext/issues/834)) ([ecea2d8](https://github.com/kontext-security/kontext/commit/ecea2d8bac958790a318a64e0d1342aac2b275bb))
+* **cowork-edr:** resolve relative EnrolmentTokenFile path in stage-windows.ps1 ([#835](https://github.com/kontext-security/kontext/issues/835)) ([18d763c](https://github.com/kontext-security/kontext/commit/18d763c203326252db61e8f5f88cb8e022ae8345))
+* **deps:** bump Go to 1.26.12 for net/http stdlib CVEs ([#833](https://github.com/kontext-security/kontext/issues/833)) ([3b6769f](https://github.com/kontext-security/kontext/commit/3b6769fbef66a8d9220080888a27fd8cc6a65a70))
+
 ## [1.26.0](https://github.com/kontext-security/kontext/compare/v1.25.0...v1.26.0) (2026-12-01)
 
 
