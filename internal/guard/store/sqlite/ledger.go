@@ -39,7 +39,7 @@ type LedgerCursor struct {
 
 const (
 	ledgerCursorUpdatedAtKeyColumn = "__cursor_updated_at_key"
-	ledgerTimestampCursorKeyLayout = "2006-01-02T15:04:05.000000000Z07:00"
+	ledgerTimestampCursorKeyLayout = sortableTimeLayout
 	maxSQLQueryParams              = 500
 )
 
@@ -260,8 +260,8 @@ func (s *Store) AuthorizationReceipts(ctx context.Context, opts LedgerExportOpti
 	query := authorizationReceiptsSelect
 	args := []any{}
 	if opts.UpdatedAfter != nil {
-		query += "\nwhere created_at > ?"
-		args = append(args, opts.UpdatedAfter.Format(time.RFC3339Nano))
+		query += "\nwhere " + comparableTimeSQL("created_at") + " > ?"
+		args = append(args, sortableTime(*opts.UpdatedAfter))
 	}
 	query += "\norder by rowid"
 	if opts.Limit > 0 {
@@ -478,8 +478,7 @@ func parseLedgerTimestamp(value string) (time.Time, error) {
 }
 
 // compareLedgerTimestamps orders stored timestamps by time, with one that does
-// not parse first. Their text does not sort by time: time.RFC3339Nano trims
-// trailing zeros, so "...:20.87Z" sorts after "...:20.871Z" ('Z' > '1').
+// not parse first. Text order is not time order; see sortableTime.
 func compareLedgerTimestamps(a, b string) int {
 	timeA, _ := parseLedgerTimestamp(a)
 	timeB, _ := parseLedgerTimestamp(b)
@@ -487,7 +486,7 @@ func compareLedgerTimestamps(a, b string) int {
 }
 
 func ledgerTimestampCursorKeyFromTime(value time.Time) string {
-	return value.UTC().Format(ledgerTimestampCursorKeyLayout)
+	return sortableTime(value)
 }
 
 func ledgerTimestampCursorKeyFromValues(values ...string) string {

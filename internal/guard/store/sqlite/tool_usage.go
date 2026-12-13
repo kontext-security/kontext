@@ -226,7 +226,7 @@ func (s *Store) ReconcileToolUsage(ctx context.Context) error {
 
 func (s *Store) toolUsageSources(ctx context.Context, now time.Time) ([]toolUsageSource, error) {
 	rows, err := s.db.QueryContext(ctx, `select session_id, transcript_path, agent, last_seen, checked_at, fingerprint, error, error_fingerprint, model from tool_usage_sources
- where last_seen >= ? or fingerprint = '' or turn_recovery_version=-1`, now.Add(-7*24*time.Hour).Format(time.RFC3339Nano))
+ where `+comparableTimeSQL("last_seen")+` >= ? or fingerprint = '' or turn_recovery_version=-1`, sortableTime(now.Add(-7*24*time.Hour)))
 	if err != nil {
 		return nil, err
 	}

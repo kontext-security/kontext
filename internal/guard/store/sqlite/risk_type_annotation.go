@@ -317,7 +317,7 @@ select r.action_id, r.session_id, coalesce(r.tool_use_id, ''),
 from risk_classifier_verdicts r
 left join authorization_actions a on a.id = r.action_id
 where r.svm_verdict = ?
-order by r.created_at, r.id
+order by `+comparableTimeSQL("r.created_at")+`, r.id
 	`, riskclassifier.VerdictRisky)
 	if err != nil {
 		return RiskTypeEnrichmentResult{}, err
