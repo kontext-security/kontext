@@ -519,6 +519,9 @@ type tokenResult struct {
 }
 
 type Refresher struct {
+	// ClaimsAuthority is the hook provider's local enforcement decision.
+	// Without it the endpoint can only attest to observation.
+	ClaimsAuthority          func(Snapshot) bool
 	OnAuthorityScanAvailable func()
 	tokenPending             chan tokenResult
 	InitialRefreshDone       chan<- struct{}
@@ -543,6 +546,8 @@ type Refresher struct {
 	// OnFailure is invoked (nil-safe) on each failed policy refresh attempt.
 	OnFailure func(error)
 
+	report        *applicationReport
+	reportFailure string
 	lastFailure   string
 	catalogWarned bool
 }
@@ -637,6 +642,16 @@ func (r *Refresher) Refresh(ctx context.Context) error {
 		diagnostic.LogAlways(r.Diagnostic, "cedar policy read was rejected as unauthorized %d times in a row; dropped the cached policy, enforcement is off until a read succeeds\n", unauthorizedThreshold)
 	}
 	r.warnCatalogMismatch()
+	// Reporting never changes the policy decision or turns an active
+	// policy into a failed refresh. Retry on the next verified read.
+	if err := r.reportApplication(ctx, token, result); err != nil {
+		if err.Error() != r.reportFailure {
+			diagnostic.LogAlways(r.Diagnostic, "cedar policy acknowledgement: %v\n", err)
+			r.reportFailure = err.Error()
+		}
+	} else {
+		r.reportFailure = ""
+	}
 	return nil
 }
 

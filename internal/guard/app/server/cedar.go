@@ -66,7 +66,7 @@ func (p *cedarPolicyProvider) DecideHook(ctx context.Context, event risk.HookEve
 	}
 
 	snapshot, _ := p.awaitPolicy(ctx)
-	claimsAuthority := p.claimsAuthority(snapshot)
+	claimsAuthority := p.enforcement.ClaimsAuthority(snapshot)
 	decision := risk.RiskDecision{}
 	currentAction := cedareval.EffectiveExecutionActionAllow
 	if claimsAuthority {
@@ -125,8 +125,10 @@ func (p *cedarPolicyProvider) awaitPolicy(ctx context.Context) (snapshot cedarpo
 	return snapshot, false
 }
 
-func (p *cedarPolicyProvider) claimsAuthority(snapshot cedarpolicy.Snapshot) bool {
-	switch p.enforcement {
+// ClaimsAuthority determines whether Cedar governs hook decisions for this
+// snapshot. Policy acknowledgements use the same decision as the hook.
+func (source CedarEnforcementSource) ClaimsAuthority(snapshot cedarpolicy.Snapshot) bool {
+	switch source {
 	case CedarEnforcementStatic:
 		if snapshot.State == cedarpolicy.StateDisabled || snapshot.State == cedarpolicy.StateNoActivePolicy {
 			return false
