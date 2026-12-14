@@ -19,6 +19,7 @@ import (
 var installationIDPattern = regexp.MustCompile(`^ins_[A-Za-z0-9_-]{32}$`)
 
 type FetchResult struct {
+	preparation   *preparation
 	AuthorityScan *bool
 	State         State
 	Deployment    *Deployment
@@ -43,7 +44,10 @@ func NewClient(baseURL string, httpClient *http.Client) (*Client, error) {
 	if httpClient == nil {
 		httpClient = cloudhttp.NewClient(10 * time.Second)
 	}
-	return &Client{baseURL: strings.TrimRight(parsed.String(), "/"), http: httpClient}, nil
+	// Both reads and application reports carry an installation credential.
+	direct := *httpClient
+	direct.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	return &Client{baseURL: strings.TrimRight(parsed.String(), "/"), http: &direct}, nil
 }
 
 func (c *Client) Fetch(ctx context.Context, installToken, installationID, deploymentIdentity string) (result FetchResult, fetchErr error) {
@@ -95,7 +99,7 @@ func (c *Client) Fetch(ctx context.Context, installToken, installationID, deploy
 			return FetchResult{}, errors.New("cedar policy: invalid not-modified ETag")
 		}
 		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 1))
-		return FetchResult{State: StateNotModified, ETag: etag}, nil
+		return FetchResult{State: StateNotModified, ETag: etag, preparation: readPreparation(resp.Header)}, nil
 	}
 
 	if resp.StatusCode == http.StatusOK {
@@ -145,7 +149,7 @@ func (c *Client) Fetch(ctx context.Context, installToken, installationID, deploy
 			if etag == "" || etag != deployment.DeploymentIdentity {
 				return FetchResult{}, errors.New("cedar policy: ETag does not match deployment identity")
 			}
-			return FetchResult{State: StateSuccess, Deployment: &deployment, ETag: etag}, nil
+			return FetchResult{State: StateSuccess, Deployment: &deployment, ETag: etag, preparation: readPreparation(resp.Header)}, nil
 		}
 		return decodeStateResult(
 			body,
