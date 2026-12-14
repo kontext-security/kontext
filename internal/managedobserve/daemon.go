@@ -500,6 +500,7 @@ func RunDaemon(ctx context.Context, opts DaemonOptions) error {
 		settings: endpointConfigCache, settingsNow: endpointConfigRefreshNow, settingsLeft: maxEnrolmentRefreshes,
 	}
 	cedarRefresher := cedarpolicy.Refresher{
+		ClaimsAuthority:    cedarEnforcement.ClaimsAuthority,
 		InitialRefreshDone: policyReady,
 		RefreshNow:         policyRefreshNow,
 		OnAuthorityScanAvailable: func() {

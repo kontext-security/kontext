@@ -519,6 +519,9 @@ type tokenResult struct {
 }
 
 type Refresher struct {
+	// ClaimsAuthority is the hook provider's local enforcement decision.
+	// Without it the endpoint can only attest to observation.
+	ClaimsAuthority          func(Snapshot) bool
 	OnAuthorityScanAvailable func()
 	tokenPending             chan tokenResult
 	InitialRefreshDone       chan<- struct{}

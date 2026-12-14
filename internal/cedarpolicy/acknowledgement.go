@@ -42,10 +42,10 @@ type applicationReport struct {
 	EffectiveMode cedareval.RolloutMode `json:"effectiveMode"`
 	Contract      int                   `json:"contract"`
 
-	identity   string
-	owner      [32]byte
-	delivered  bool
-	ineligible bool
+	identity  string
+	owner     [32]byte
+	delivered bool
+	rejection error
 }
 
 func (r *Refresher) reportApplication(ctx context.Context, token string, result FetchResult) error {
@@ -64,13 +64,18 @@ func (r *Refresher) reportApplication(ctx context.Context, token string, result 
 		d.DeploymentIdentity != result.ETag || d.PolicySet.SourceHash != p.ArtifactDigest {
 		return errors.New("preparation does not match the active deployment")
 	}
+	mode := cedareval.RolloutModeObserve
+	if r.ClaimsAuthority != nil && r.ClaimsAuthority(snapshot) {
+		mode = cedareval.RolloutModeEnforce
+	}
 	now := r.now()
 	owner := sha256.Sum256([]byte(token))
 	report := r.report
 	// Refresh evidence daily within the fleet's seven-day freshness window.
 	// A retry after a lost response must replay the exact event and timestamp.
 	if report == nil || report.owner != owner || report.identity != result.ETag ||
-		report.preparation != *p || now.Before(report.AppliedAt) || now.Sub(report.AppliedAt) >= 24*time.Hour {
+		report.preparation != *p || report.EffectiveMode != mode ||
+		now.Before(report.AppliedAt) || now.Sub(report.AppliedAt) >= 24*time.Hour {
 		// The hook constructs this same evaluator lazily. A correct digest alone
 		// cannot prove that the local Cedar engine accepts the source.
 		if _, err := cedareval.New(d.PolicySet.Source); err != nil {
@@ -82,13 +87,13 @@ func (r *Refresher) reportApplication(ctx context.Context, token string, result 
 		}
 		report = &applicationReport{
 			preparation: *p, EventID: id.String(), AppliedAt: now,
-			EffectiveMode: d.RolloutMode, Contract: d.RequestContractVersion,
+			EffectiveMode: mode, Contract: d.RequestContractVersion,
 			identity: result.ETag, owner: owner,
 		}
 		r.report = report
 	}
-	if report.ineligible {
-		return errIneligible
+	if report.rejection != nil {
+		return report.rejection
 	}
 	if report.delivered {
 		return nil
@@ -114,10 +119,16 @@ func (r *Refresher) reportApplication(ctx context.Context, token string, result 
 		// Shared installation keys can fetch policies but cannot attest.
 		// Do not repeat a denied request on every poll for that credential.
 		if resp.StatusCode == http.StatusNotFound {
-			report.ineligible = true
+			report.rejection = errIneligible
 			return errIneligible
 		}
 		if resp.StatusCode == http.StatusConflict {
+			// A server requiring an exact preparation match cannot accept a
+			// local observe override. Avoid retrying it on every poll.
+			if mode != d.RolloutMode {
+				report.rejection = errors.New("server rejected local mode differing from prepared policy (HTTP 409)")
+				return report.rejection
+			}
 			r.report = nil
 		}
 		return fmt.Errorf("unexpected response HTTP %d", resp.StatusCode)

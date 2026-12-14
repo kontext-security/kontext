@@ -58,7 +58,7 @@ func TestReportAfterActivation(t *testing.T) {
 		t.Fatal(err)
 	}
 	now := time.Now().UTC()
-	r := Refresher{Client: client, Cache: cache, TokenSource: func(context.Context) (string, error) { return "personal", nil }, InstallationID: id, Now: func() time.Time { return now }}
+	r := Refresher{ClaimsAuthority: DeploymentClaimsEnforce, Client: client, Cache: cache, TokenSource: func(context.Context) (string, error) { return "personal", nil }, InstallationID: id, Now: func() time.Time { return now }}
 	refresh := func() {
 		t.Helper()
 		if err := r.Refresh(t.Context()); err != nil || cache.Current().Status.Stale {
@@ -85,6 +85,53 @@ func TestReportAfterActivation(t *testing.T) {
 	refresh()
 	if len(events) != 4 || events[2] == events[3] || !strings.Contains(events[2], `"revision":36`) {
 		t.Fatal("missing fresh evidence")
+	}
+}
+
+func TestReportUsesLocalAuthorityOnActivationAndRevalidation(t *testing.T) {
+	d := testDeployment(t, cedareval.RolloutModeEnforce)
+	var events []applicationReport
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, q *http.Request) {
+		if q.Method == http.MethodGet {
+			w.Header().Set("ETag", `"`+d.DeploymentIdentity+`"`)
+			w.Header().Set("X-Kontext-Policy-Revision", "7")
+			w.Header().Set("X-Kontext-Policy-Artifact-Digest", d.PolicySet.SourceHash)
+			if q.Header.Get("If-None-Match") != "" {
+				w.WriteHeader(http.StatusNotModified)
+				return
+			}
+			_ = json.NewEncoder(w).Encode(d)
+			return
+		}
+		var event applicationReport
+		if err := json.NewDecoder(q.Body).Decode(&event); err != nil {
+			t.Error(err)
+		}
+		events = append(events, event)
+		if event.EffectiveMode != d.RolloutMode {
+			w.WriteHeader(http.StatusConflict)
+			return
+		}
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer server.Close()
+	client, err := NewClient(server.URL, server.Client())
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := Refresher{Client: client, Cache: NewCache("", 0), InstallationID: d.EvaluationPrincipal.EntityID,
+		TokenSource: func(context.Context) (string, error) { return "personal", nil }}
+	observe := func(Snapshot) bool { return false }
+	for _, authority := range []func(Snapshot) bool{observe, observe, DeploymentClaimsEnforce, observe} {
+		r.ClaimsAuthority = authority
+		if err := r.Refresh(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if len(events) != 3 || events[0].EffectiveMode != cedareval.RolloutModeObserve ||
+		events[1].EffectiveMode != cedareval.RolloutModeEnforce || events[2].EffectiveMode != cedareval.RolloutModeObserve ||
+		events[1].EventID == events[2].EventID || r.reportFailure == "" {
+		t.Fatalf("unexpected local authority reports: %+v, failure %q", events, r.reportFailure)
 	}
 }
 
