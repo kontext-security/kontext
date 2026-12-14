@@ -90,6 +90,7 @@ func Run(ctx context.Context, opts RunOptions) error {
 
 	status.Update(func(st *StatusSnapshot) {
 		st.State = "ready"
+		st.LocalReady = true
 		st.UID = os.Geteuid()
 		st.GID = os.Getegid()
 		if shipper.creds != nil {

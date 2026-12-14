@@ -44,6 +44,12 @@ jobs:
       - name: Verify modules
         run: go mod verify
 
+      - name: Verify Cowork installer, signer and dual-architecture package
+        run: |
+          python3 scripts/cowork-edr/test_installer.py
+          (cd scripts/cowork-edr/sign && go test ./...)
+          python3 scripts/cowork-edr/build.py --output "$RUNNER_TEMP/cowork-edr"
+
       - name: Check formatting
         run: test -z "$(gofmt -l cmd internal pkg scripts)"
 
@@ -125,3 +131,11 @@ jobs:
       - name: Test
         shell: bash
         run: go test -count=1 ./...
+
+      - name: Parse Cowork staging script
+        shell: powershell
+        run: |
+          $errorsFound = $null
+          $path = (Resolve-Path scripts/cowork-edr/stage-windows.ps1).Path
+          [void][System.Management.Automation.Language.Parser]::ParseFile($path, [ref]$null, [ref]$errorsFound)
+          if ($errorsFound.Count) { throw $errorsFound[0] }

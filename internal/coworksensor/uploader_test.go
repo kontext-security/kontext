@@ -34,7 +34,7 @@ func TestShipperEnrolOnceAndReuseAcrossReboot(t *testing.T) {
 			_ = json.NewEncoder(w).Encode(enrolResponse{
 				InstallationID: req.InstallationID,
 				ClientSecret:   "kxi_per_vm_secret_1",
-				ExpiresAt:      "2027-03-10T00:00:00Z",
+				ExpiresAt:      time.Now().Add(90 * 24 * time.Hour).UTC().Format(time.RFC3339),
 			})
 		case BatchEndpoint:
 			var b Batch
@@ -139,6 +139,7 @@ func TestShipperRevokedSecretFailsClosedWithoutReenrol(t *testing.T) {
 			_ = json.NewEncoder(w).Encode(enrolResponse{
 				InstallationID: req.InstallationID,
 				ClientSecret:   "kxi_secret_revokable",
+				ExpiresAt:      "2027-03-10T00:00:00Z",
 			})
 		case BatchEndpoint:
 			w.WriteHeader(int(batchStatus.Load()))
@@ -207,6 +208,7 @@ func TestShipperOfflineRetryAndDropAccounting(t *testing.T) {
 			_ = json.NewEncoder(w).Encode(enrolResponse{
 				InstallationID: req.InstallationID,
 				ClientSecret:   "kxi_retry_secret",
+				ExpiresAt:      "2027-03-10T00:00:00Z",
 			})
 		case BatchEndpoint:
 			if failFirst.Swap(false) {
@@ -281,10 +283,19 @@ func TestShipperOfflineRetryAndDropAccounting(t *testing.T) {
 		t.Fatalf("second batch Step failed: %v", err)
 	}
 
+	kernelDrops.Add(2)
+	now = now.Add(DefaultHeartbeatInterval)
+	if err := s.Step(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+
 	mu.Lock()
 	defer mu.Unlock()
-	if len(batches) != 2 {
-		t.Fatalf("got %d batches, want 2", len(batches))
+	if len(batches) != 3 {
+		t.Fatalf("got %d batches, want 3", len(batches))
+	}
+	if batches[2].DroppedEvents != 10 || len(batches[2].Events) != 0 {
+		t.Fatal("heartbeat must report the cumulative boot total")
 	}
 	if batches[0].DroppedEvents != 8 {
 		t.Fatalf("first batch dropped_events = %d, want 8 (3 user + 5 kernel)", batches[0].DroppedEvents)
@@ -294,6 +305,121 @@ func TestShipperOfflineRetryAndDropAccounting(t *testing.T) {
 	}
 	if batches[1].DroppedEvents != 0 {
 		t.Fatalf("second batch dropped_events = %d, want 0", batches[1].DroppedEvents)
+	}
+}
+
+func TestShipperCredentialLifecycle(t *testing.T) {
+	for _, scenario := range []string{"near expiry", "token rotated", "expired on server", "different origin", "invalid response", "renewal denied", "renewal unavailable"} {
+		t.Run(scenario, func(t *testing.T) {
+			stateDir := t.TempDir()
+			installID, err := LoadOrCreateInstallationID(stateDir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			start := time.Date(2026, 12, 12, 12, 0, 0, 0, time.UTC)
+			now := start
+			var enrolments, uploads atomic.Int32
+			server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+				switch request.URL.Path {
+				case EnrolEndpoint:
+					enrolments.Add(1)
+					var body enrolRequest
+					if json.NewDecoder(request.Body).Decode(&body) != nil || body.InstallationID != installID || body.EnrolmentToken != "kxe_synthetic_current" {
+						t.Error("invalid enrolment request")
+					}
+					if scenario == "different origin" {
+						if body.Method != "enrolment_token" || request.Header.Get("Authorization") != "" {
+							t.Error("previous credential forwarded to another origin")
+						}
+					} else if body.Method != "renew" || request.Header.Get("Authorization") != "Bearer kxi_synthetic_old" {
+						t.Error("missing renewal proof")
+					}
+					if scenario == "renewal denied" {
+						writer.WriteHeader(http.StatusForbidden)
+						return
+					}
+					if scenario == "renewal unavailable" {
+						writer.WriteHeader(http.StatusServiceUnavailable)
+						return
+					}
+					expiry := start.Add(48 * time.Hour).Format(time.RFC3339)
+					if scenario == "invalid response" {
+						expiry = "invalid"
+					}
+					json.NewEncoder(writer).Encode(enrolResponse{InstallationID: installID, ClientSecret: "kxi_synthetic_new", ExpiresAt: expiry})
+				case BatchEndpoint:
+					if uploads.Add(1) == 1 && scenario == "expired on server" {
+						writer.Header().Set("X-Kontext-Credential-Expired", "true")
+						writer.WriteHeader(http.StatusUnauthorized)
+						return
+					}
+					expected := "Bearer kxi_synthetic_new"
+					if scenario == "renewal unavailable" {
+						expected = "Bearer kxi_synthetic_old"
+					}
+					if request.Header.Get("Authorization") != expected {
+						t.Error("stale upload credential")
+					}
+					writer.WriteHeader(http.StatusAccepted)
+				default:
+					t.Error("unexpected endpoint")
+				}
+			}))
+			defer server.Close()
+			enroll := EnrollConfig{CloudURL: server.URL, EnrolmentToken: "kxe_synthetic_current", AllowHTTPLoopback: true}
+			old := Credentials{InstallationID: installID, ClientSecret: "kxi_synthetic_old", CloudURL: server.URL, EnrolmentTokenSHA256: enroll.TokenSHA256(), ExpiresAt: start.Add(6 * time.Hour).Format(time.RFC3339)}
+			switch scenario {
+			case "token rotated":
+				previous := enroll
+				previous.EnrolmentToken = "kxe_synthetic_previous"
+				old.EnrolmentTokenSHA256 = previous.TokenSHA256()
+				old.ExpiresAt = start.Add(24 * time.Hour).Format(time.RFC3339)
+			case "expired on server":
+				old.ExpiresAt = start.Add(24 * time.Hour).Format(time.RFC3339)
+			case "different origin":
+				old.CloudURL = "https://previous.invalid"
+			}
+			if err := SaveCredentials(stateDir, old); err != nil {
+				t.Fatal(err)
+			}
+			queue := NewQueue(32, 10)
+			queue.Enqueue(Event{Kind: EventKindExec, Comm: "id"})
+			shipper, err := NewShipper(ShipperOptions{Enroll: enroll, StateDir: stateDir, Queue: queue, HTTPClient: server.Client(), Now: func() time.Time { return now }})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if scenario == "expired on server" {
+				if shipper.Step(t.Context()) == nil || queue.Len() != 1 || shipper.Step(t.Context()) != nil || enrolments.Load() != 0 {
+					t.Fatal("expected bounded retry with queued event")
+				}
+				now = now.Add(time.Minute)
+			}
+			stepErr := shipper.Step(t.Context())
+			saved, found, err := LoadCredentials(stateDir, true)
+			if err != nil || !found || enrolments.Load() != 1 {
+				t.Fatal("expected a single enrolment attempt and saved credentials")
+			}
+			if scenario == "invalid response" || scenario == "renewal denied" {
+				if stepErr == nil || queue.Len() != 1 || saved != old || uploads.Load() != 0 {
+					t.Fatal("failed renewal must preserve state and queued events")
+				}
+				return
+			}
+			if scenario == "renewal unavailable" {
+				if stepErr == nil || saved != old || queue.Len() != 0 || uploads.Load() != 1 {
+					t.Fatal("transient renewal failure interrupted a valid upload")
+				}
+				queue.Enqueue(Event{Kind: EventKindExec, Comm: "id"})
+				now = start.Add(renewalWindow)
+				if shipper.Step(t.Context()) == nil || queue.Len() != 1 || uploads.Load() != 1 {
+					t.Fatal("expired credentials must not be used during an outage")
+				}
+				return
+			}
+			if stepErr != nil || queue.Len() != 0 || saved.ClientSecret != "kxi_synthetic_new" || saved.EnrolmentTokenSHA256 != enroll.TokenSHA256() || saved.CloudURL != server.URL {
+				t.Fatalf("credential change or upload failed: %v", stepErr)
+			}
+		})
 	}
 }
 
