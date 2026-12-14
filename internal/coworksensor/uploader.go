@@ -28,9 +28,12 @@ const (
 	DefaultHTTPTimeout       = 15 * time.Second
 	DefaultMinBackoff        = 2 * time.Second
 	DefaultMaxBackoff        = 60 * time.Second
+	renewalWindow            = 6 * time.Hour
 
 	maxResponseReadBytes = 8 * 1024
 )
+
+var errEnrolmentUnavailable = errors.New("enrolment temporarily unavailable")
 
 // Queue is a bounded thread-safe FIFO buffer for scrubbed VM events.
 // Under flood it drops incoming events and tracks exact cumulative drop counts.
@@ -230,6 +233,8 @@ type Shipper struct {
 	backoff          time.Duration
 	lastSuccessAt    time.Time
 	sentInitialBeat  bool
+	renewRequired    bool
+	nextRenewalAt    time.Time
 }
 
 type enrolRequest struct {
@@ -307,13 +312,12 @@ func NewShipper(opts ShipperOptions) (*Shipper, error) {
 		client: client,
 	}
 
-	// Load existing persisted credentials if they still match the active cloud
-	// origin and enrolment token digest (avoids re-enrolling on VM reboot).
 	creds, ok, err := LoadCredentials(opts.StateDir, opts.Enroll.AllowHTTPLoopback)
 	if err != nil {
 		fmt.Fprintf(opts.Log, "cowork-sensor: stored credentials unreadable (%v); will enrol\n", err)
-	} else if ok && creds.CloudURL == opts.Enroll.CloudURL && creds.EnrolmentTokenSHA256 == opts.Enroll.TokenSHA256() {
+	} else if ok && creds.CloudURL == opts.Enroll.CloudURL {
 		s.creds = &creds
+		s.renewRequired = creds.EnrolmentTokenSHA256 != opts.Enroll.TokenSHA256()
 	}
 
 	return s, nil
@@ -333,8 +337,9 @@ func (s *Shipper) Run(ctx context.Context) error {
 		case <-ctx.Done():
 			flushCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 			defer cancel()
-			s.nextRetryAt = time.Time{}
-			_ = s.flushAll(flushCtx, 3)
+			if s.usableCredential(s.opts.Now()) {
+				_ = s.flushAll(flushCtx, 3)
+			}
 			return nil
 		case <-s.opts.Queue.Notify():
 			_ = s.Step(ctx)
@@ -351,8 +356,20 @@ func (s *Shipper) Step(ctx context.Context) error {
 		return nil
 	}
 
-	if s.creds == nil {
+	if s.needsEnrolment(now) {
 		if err := s.enrol(ctx); err != nil {
+			now = s.opts.Now()
+			if errors.Is(err, errEnrolmentUnavailable) && s.usableCredential(now) {
+				s.nextRenewalAt = now.Add(s.opts.MaxBackoff)
+				if uploadErr := s.flushAll(ctx, 10); uploadErr != nil {
+					return uploadErr
+				}
+				s.opts.Status.Update(func(st *StatusSnapshot) {
+					st.State = "degraded"
+					st.LastError = err.Error()
+				})
+				return err
+			}
 			s.scheduleBackoff(now, err)
 			return err
 		}
@@ -360,6 +377,19 @@ func (s *Shipper) Step(ctx context.Context) error {
 	}
 
 	return s.flushAll(ctx, 10)
+}
+
+func (s *Shipper) usableCredential(now time.Time) bool {
+	if s.creds == nil || s.renewRequired {
+		return false
+	}
+	expiry, err := time.Parse(time.RFC3339, s.creds.ExpiresAt)
+	return err == nil && expiry.After(now)
+}
+
+func (s *Shipper) needsEnrolment(now time.Time) bool {
+	return !s.usableCredential(now) ||
+		(!now.Before(s.nextRenewalAt) && !s.usableCredential(now.Add(renewalWindow)))
 }
 
 func (s *Shipper) flushAll(ctx context.Context, maxBatches int) error {
@@ -398,8 +428,15 @@ func (s *Shipper) enrol(ctx context.Context) error {
 		return fmt.Errorf("prepare installation id: %w", err)
 	}
 
+	method := "enrolment_token"
+	if s.creds != nil {
+		if s.creds.InstallationID != installID {
+			return errors.New("stored credentials do not match installation id")
+		}
+		method = "renew"
+	}
 	body, err := json.Marshal(enrolRequest{
-		Method:         "enrolment_token",
+		Method:         method,
 		EnrolmentToken: s.opts.Enroll.EnrolmentToken,
 		InstallationID: installID,
 		SensorVersion:  s.opts.SensorVersion,
@@ -416,18 +453,25 @@ func (s *Shipper) enrol(ctx context.Context) error {
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Accept", "application/json")
+	if s.creds != nil {
+		req.Header.Set("Authorization", "Bearer "+s.creds.ClientSecret)
+	}
 
 	resp, err := s.client.Do(req)
 	if err != nil {
-		return fmt.Errorf("enrol request failed: %w", err)
+		return fmt.Errorf("%w: %w", errEnrolmentUnavailable, err)
 	}
 	defer resp.Body.Close()
 	rawResp, _ := io.ReadAll(io.LimitReader(resp.Body, maxResponseReadBytes))
 
 	if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {
 		// Fail closed with max backoff on rejected enrolment token.
+		s.renewRequired = true
 		s.backoff = s.opts.MaxBackoff
 		return fmt.Errorf("enrolment rejected (HTTP %d)", resp.StatusCode)
+	}
+	if resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode >= 500 {
+		return fmt.Errorf("%w (HTTP %d)", errEnrolmentUnavailable, resp.StatusCode)
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return fmt.Errorf("enrolment failed (HTTP %d)", resp.StatusCode)
@@ -437,8 +481,12 @@ func (s *Shipper) enrol(ctx context.Context) error {
 	if err := json.Unmarshal(rawResp, &parsed); err != nil {
 		return fmt.Errorf("decode enrolment response: %w", err)
 	}
-	if parsed.InstallationID == "" {
-		parsed.InstallationID = installID
+	if parsed.InstallationID != installID {
+		return errors.New("enrolment response installation id mismatch")
+	}
+	expiry, err := time.Parse(time.RFC3339, parsed.ExpiresAt)
+	if err != nil || !expiry.After(s.opts.Now().Add(renewalWindow)) {
+		return errors.New("invalid enrolment response expiry")
 	}
 	creds := Credentials{
 		InstallationID:       parsed.InstallationID,
@@ -454,6 +502,9 @@ func (s *Shipper) enrol(ctx context.Context) error {
 		return fmt.Errorf("persist credentials: %w", err)
 	}
 	s.creds = &creds
+	s.renewRequired = false
+	s.nextRenewalAt = time.Time{}
+	s.sentInitialBeat = false
 	s.opts.Status.Update(func(st *StatusSnapshot) {
 		st.State = "enrolled"
 		st.InstallationID = creds.InstallationID
@@ -472,12 +523,9 @@ func (s *Shipper) postBatch(ctx context.Context, events []Event) error {
 		}
 	}
 
-	var dropDelta uint64
-	if curUserDrops > s.ackedUserDrops {
-		dropDelta += curUserDrops - s.ackedUserDrops
-	}
-	if curKernelDrops > s.ackedKernelDrops {
-		dropDelta += curKernelDrops - s.ackedKernelDrops
+	var reportedBootTotal uint64
+	if curUserDrops > s.ackedUserDrops || curKernelDrops > s.ackedKernelDrops {
+		reportedBootTotal = curUserDrops + curKernelDrops
 	}
 
 	payload := Batch{
@@ -486,7 +534,7 @@ func (s *Shipper) postBatch(ctx context.Context, events []Event) error {
 		SensorVersion: s.opts.SensorVersion,
 		Arch:          s.opts.Arch,
 		HostRef:       s.opts.HostRef,
-		DroppedEvents: dropDelta,
+		DroppedEvents: reportedBootTotal,
 		Events:        events,
 	}
 	body, err := json.Marshal(payload)
@@ -533,10 +581,17 @@ func (s *Shipper) postBatch(ctx context.Context, events []Event) error {
 		// Fail closed: revoked/invalid client secret must NEVER silently re-enrol
 		// using the old enrolment token. Keep events bounded and back off.
 		s.opts.Queue.RequeueFront(events)
+		if resp.StatusCode == http.StatusUnauthorized && resp.Header.Get("X-Kontext-Credential-Expired") == "true" {
+			s.renewRequired = true
+			err := errors.New("installation credential expired")
+			s.scheduleBackoff(now, err)
+			return err
+		}
 		s.backoff = s.opts.MaxBackoff
 		s.nextRetryAt = now.Add(s.opts.MaxBackoff)
 		err := fmt.Errorf("batch rejected: unauthorized (HTTP %d)", resp.StatusCode)
 		s.opts.Status.Update(func(st *StatusSnapshot) {
+			st.State = "degraded"
 			st.LastError = err.Error()
 		})
 		fmt.Fprintf(s.opts.Log, "cowork-sensor: %v; holding off for %s\n", err, s.opts.MaxBackoff)
@@ -572,6 +627,7 @@ func (s *Shipper) scheduleBackoff(now time.Time, err error) {
 	}
 	s.nextRetryAt = now.Add(s.backoff)
 	s.opts.Status.Update(func(st *StatusSnapshot) {
+		st.State = "degraded"
 		st.LastError = err.Error()
 	})
 	fmt.Fprintf(s.opts.Log, "cowork-sensor: %v; retrying in %s\n", err, s.backoff)

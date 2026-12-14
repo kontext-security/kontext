@@ -15,23 +15,29 @@ VENDOR = "06a9bcc2a0ed47cb8029fe34a059a5e8"
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output", type=Path, required=True)
-    parser.add_argument("--cloud-url", required=True, help="Kontext Cloud origin (e.g. https://api.staging.kontext.security)")
-    parser.add_argument("--enrolment-token-file", type=Path, required=True, help="private file containing kxe_ enrolment token")
+    parser.add_argument("--cloud-url", help="Kontext Cloud origin (e.g. https://api.staging.kontext.security)")
+    action = parser.add_mutually_exclusive_group(required=True)
+    action.add_argument("--enrolment-token-file", type=Path, help="private file containing kxe_ enrolment token")
+    action.add_argument("--remove-sensor", action="store_true", help="run the signed package's uninstaller on next VM boot")
     parser.add_argument("--package-path", default=DEFAULT_PACKAGE)
     parser.add_argument("--allow-http-loopback", action="store_true")
     parser.add_argument("--display-name", default="Kontext Cowork EDR")
     args = parser.parse_args()
 
-    token = args.enrolment_token_file.read_text(encoding="utf-8").strip()
-    if not token:
-        parser.error("enrolment token file is empty")
-
-    config: dict[str, object] = {
-        "cloud_url": args.cloud_url.rstrip("/"),
-        "enrolment_token": token,
-    }
-    if args.allow_http_loopback:
-        config["allow_http_loopback"] = True
+    config: dict[str, object]
+    if args.remove_sensor:
+        if args.cloud_url or args.allow_http_loopback:
+            parser.error("removal does not accept connection settings")
+        config = {"action": "uninstall"}
+    else:
+        if not args.cloud_url:
+            parser.error("--cloud-url is required for installation")
+        token = args.enrolment_token_file.read_text(encoding="utf-8").strip()
+        if not token:
+            parser.error("enrolment token file is empty")
+        config = {"cloud_url": args.cloud_url.rstrip("/"), "enrolment_token": token}
+        if args.allow_http_loopback:
+            config["allow_http_loopback"] = True
 
     config_json = json.dumps(config, separators=(",", ":"))
     if len(config_json.encode("utf-8")) > 32768:
@@ -45,8 +51,9 @@ def main() -> None:
         "PayloadScope": "System",
         "PayloadDisplayName": args.display_name,
         "PayloadDescription": (
-            "Configures Kontext Cowork EDR in local Claude Cowork VMs. "
-            "Remove this profile to stop future installation; run uninstall.sh inside the VM to remove an existing sensor."
+            "Removes the sensor on the next Cowork VM boot. Confirm the run before removing this profile."
+            if args.remove_sensor else
+            "Configures Kontext Cowork EDR. Deploy the removal profile and restart Cowork before removing this profile."
         ),
         "PayloadOrganization": "Kontext",
         "PayloadRemovalDisallowed": False,

@@ -87,14 +87,14 @@ func TestDecodeExecAndScrubSecrets(t *testing.T) {
 		},
 		{
 			name:           "bwrap two-token setenv password and proxyauth",
-			argv:           []string{"bwrap", "--setenv", "CLOUDSDK_PROXY_PASSWORD", "705a9714cb08a574855fa69ba220d795", "--setenv", "GIT_SSH_COMMAND", "ssh -o ProxyCommand='socat - PROXY:localhost:%h:%p,proxyauth=srt.abc:705a9714cb08a574855fa69ba220d795'"},
-			forbidden:      []string{"705a9714cb08a574855fa69ba220d795", "srt.abc"},
+			argv:           []string{"bwrap", "--setenv", "CLOUDSDK_PROXY_PASSWORD", "synthetic-proxy-fixture-not-a-secret", "--setenv", "GIT_SSH_COMMAND", "ssh -o ProxyCommand='socat - PROXY:localhost:%h:%p,proxyauth=srt.abc:synthetic-proxy-fixture-not-a-secret'"},
+			forbidden:      []string{"synthetic-proxy-fixture-not-a-secret", "srt.abc"},
 			mustContainAny: "[REDACTED_SECRET]",
 		},
 		{
 			name:           "sh -c inline setenv password",
-			argv:           []string{"/bin/sh", "-c", "bwrap --setenv CLOUDSDK_PROXY_PASSWORD 705a9714cb08a574855fa69ba220d795 -- echo hi"},
-			forbidden:      []string{"705a9714cb08a574855fa69ba220d795"},
+			argv:           []string{"/bin/sh", "-c", "bwrap --setenv CLOUDSDK_PROXY_PASSWORD synthetic-proxy-fixture-not-a-secret -- echo hi"},
+			forbidden:      []string{"synthetic-proxy-fixture-not-a-secret"},
 			mustContainAny: "[REDACTED_SECRET]",
 		},
 		{

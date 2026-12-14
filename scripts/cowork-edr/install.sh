@@ -25,23 +25,6 @@ die() {
 [ "$(id -u)" = 0 ] || die "installer must run as root" 1
 [ "$(uname -s)" = Linux ] || die "this package only runs inside the Cowork Linux VM" 1
 
-# Honor Anthropic's optional host-attached persistent state directory if present.
-EXT_STATE="${COWORK_EDR_INTEGRATION_STATE_DIR:-}"
-if [ -n "$EXT_STATE" ]; then
-    EXT_STATE=$(printf '%s' "$EXT_STATE" | sed 's:/*$::')
-    case "$EXT_STATE" in
-        ''|'/'|'/tmp'|'/tmp/'*|'/var/tmp'|'/var/tmp/'*|*'..'*|*[[:space:]]*)
-            die "invalid COWORK_EDR_INTEGRATION_STATE_DIR" 3
-            ;;
-        /*) ;;
-        *)
-            die "COWORK_EDR_INTEGRATION_STATE_DIR must be an absolute path" 3
-            ;;
-    esac
-    [ -d "$EXT_STATE" ] && [ ! -L "$EXT_STATE" ] || die "COWORK_EDR_INTEGRATION_STATE_DIR must be an existing non-symlink directory" 3
-    STATE="$EXT_STATE/kontext-cowork"
-fi
-
 raw_arch="${COWORK_VM_ARCH:-$(uname -m)}"
 case "$raw_arch" in
     arm64|aarch64)
@@ -67,6 +50,10 @@ if [ -n "$CFG_SRC" ]; then
     cfg_size=$(wc -c < "$CFG_SRC" | tr -d '[:space:]')
     if [ "$cfg_size" -le 2 ] || [ "$cfg_size" -gt 32768 ]; then
         die "COWORK_EDR_INTEGRATION_CONFIG_FILE size out of bounds ($cfg_size bytes)" 3
+    fi
+    removal='{"action":"uninstall"}'
+    if [ "$cfg_size" -eq "${#removal}" ] && grep -Fxq "$removal" "$CFG_SRC"; then
+        exec /bin/sh "$HERE/uninstall.sh"
     fi
 elif [ ! -f "$ETC/enroll.json" ]; then
     die "missing COWORK_EDR_INTEGRATION_CONFIG_FILE and no prior $ETC/enroll.json present" 3
@@ -97,52 +84,65 @@ else
     rm -f "$ETC/host-ref"
 fi
 
-# Record resolved persistent state dir for the systemd unit (strictly non-secret).
-printf 'KONTEXT_COWORK_STATE_DIR=%s\n' "$STATE" > "$ETC/service.env.new"
-chmod 0644 "$ETC/service.env.new"
-chown root:root "$ETC/service.env.new"
-mv -f "$ETC/service.env.new" "$ETC/service.env"
-
 # Clean up any legacy hook drop-in from earlier internal prototypes.
 rm -f "$LEGACY_HOOK"
 
 # Stop prior service before replacing the binary in place.
-if [ -d /run/systemd/system ]; then
-    systemctl stop kontext-cowork.service 2>/dev/null || true
-fi
+/bin/sh "$HERE/uninstall.sh" --stop-only
 
 install -m 0755 -o root -g root "$BIN_SRC" "$LIB/kontext-cowork-sensor.new"
 mv -f "$LIB/kontext-cowork-sensor.new" "$LIB/kontext-cowork-sensor"
 install -m 0755 -o root -g root "$HERE/uninstall.sh" "$LIB/uninstall.sh"
 
+read_sensor_status() {
+    [ -f "$RUN/status.txt" ] && [ ! -L "$RUN/status.txt" ] || return 1
+    if command -v runuser >/dev/null 2>&1; then
+        timeout 2s runuser -u "$SENSOR_USER" -- head -c 2048 "$RUN/status.txt"
+    else
+        timeout 2s su -s /bin/sh "$SENSOR_USER" -c 'head -c 2048 /run/kontext-cowork/status.txt'
+    fi
+}
+
+report_startup_failure() {
+    status=$(read_sensor_status 2>/dev/null) || return 0
+    phase=$(printf '%s\n' "$status" | head -n 1)
+    case "$phase" in
+        state=starting|state=config_error|state=bpf_error|state=privdrop_error|state=shipper_error)
+            printf 'Kontext Cowork sensor %s\n' "$phase" >&2 ;;
+    esac
+}
+
+wait_for_ready() {
+    case "$1" in
+        ''|0|*[!0-9]*) return 1 ;;
+    esac
+    attempts=0
+    while [ "$attempts" -lt 10 ] && kill -0 "$1" 2>/dev/null; do
+        if snapshot=$(read_sensor_status 2>/dev/null) &&
+            printf '%s\n' "$snapshot" | grep -Fxq "pid=$1" &&
+            printf '%s\n' "$snapshot" | grep -Eq '^state=(ready|enrolled|streaming|degraded)$' &&
+            printf '%s\n' "$snapshot" | grep -Fxq 'local_ready=true'; then
+            kill -0 "$1" 2>/dev/null && return 0
+        fi
+        sleep 1
+        attempts=$((attempts + 1))
+    done
+    return 1
+}
+
 if [ -d /run/systemd/system ]; then
     install -m 0644 -o root -g root "$HERE/kontext-cowork.service" "$UNIT_PATH"
     systemctl daemon-reload
-    systemctl enable kontext-cowork.service >/dev/null 2>&1 || true
-    restart_ok=1
-    systemctl restart kontext-cowork.service || restart_ok=0
-    # Quick local check that the binary launched and wrote status.txt (never waits on cloud).
-    n=0
-    while [ "$restart_ok" = 1 ] && [ "$n" -lt 4 ] && [ ! -f "$RUN/status.txt" ]; do
-        sleep 1
-        n=$((n + 1))
-    done
-    if [ "$restart_ok" != 1 ] || ! systemctl is-active --quiet kontext-cowork.service; then
-        # Emit non-secret diagnostics to stderr so Claude captures the last 4 KB
-        # in cowork-edr-integration.txt per Anthropic Partner Guide §4.9(e).
-        # Read status.txt as the unprivileged sensor user so a symlink cannot read
-        # root-only files like /etc/kontext-cowork/enroll.json.
-        if [ -f "$RUN/status.txt" ] && [ ! -L "$RUN/status.txt" ]; then
-            echo "--- sensor status.txt ---" >&2
-            if command -v runuser >/dev/null 2>&1; then
-                runuser -u "$SENSOR_USER" -- head -c 2048 "$RUN/status.txt" >&2 || true
-            else
-                su -s /bin/sh "$SENSOR_USER" -c 'head -c 2048 /run/kontext-cowork/status.txt' >&2 || true
-            fi
-        fi
-        echo "--- systemctl status kontext-cowork.service ---" >&2
-        systemctl status kontext-cowork.service --no-pager --lines=20 >&2 || true
-        die "kontext-cowork.service failed to stay active" 4
+    rm -f "$RUN/status.txt"
+    if ! systemctl start kontext-cowork.service ||
+        ! sensor_pid=$(systemctl show --property MainPID --value kontext-cowork.service) ||
+        ! wait_for_ready "$sensor_pid" ||
+        ! systemctl is-active --quiet kontext-cowork.service ||
+        [ "$(systemctl show --property MainPID --value kontext-cowork.service)" != "$sensor_pid" ]; then
+        report_startup_failure
+        systemctl show -p ActiveState -p Result -p ExecMainStatus kontext-cowork.service >&2 || true
+        systemctl stop kontext-cowork.service || true
+        die "kontext-cowork.service did not reach local readiness" 4
     fi
 else
     # Fallback for non-systemd Linux environments.
@@ -157,13 +157,7 @@ else
     if [ ! -e "$LOG_FILE" ]; then
         install -m 0640 -o "$SENSOR_USER" -g "$SENSOR_USER" /dev/null "$LOG_FILE"
     fi
-    if [ -f "$ETC/sensor.pid" ]; then
-        old_pid=$(cat "$ETC/sensor.pid" 2>/dev/null || true)
-        case "$old_pid" in
-            ''|*[!0-9]*) ;;
-            *) kill -TERM "$old_pid" 2>/dev/null || true ;;
-        esac
-    fi
+    rm -f "$RUN/status.txt"
     nohup "$LIB/kontext-cowork-sensor" \
         --enroll-config "$ETC/enroll.json" \
         --host-ref-file "$ETC/host-ref" \
@@ -173,11 +167,10 @@ else
     sensor_pid=$!
     printf '%s\n' "$sensor_pid" > "$ETC/sensor.pid"
     chmod 0644 "$ETC/sensor.pid"
-    sleep 1
-    if ! kill -0 "$sensor_pid" 2>/dev/null; then
-        echo "--- sensor.log (last 20 lines) ---" >&2
-        tail -n 20 "$LOG_FILE" >&2 || true
-        die "kontext-cowork-sensor exited immediately after launch" 4
+    if ! wait_for_ready "$sensor_pid"; then
+        report_startup_failure
+        /bin/sh "$HERE/uninstall.sh" --stop-only
+        die "kontext-cowork-sensor did not reach local readiness" 4
     fi
 fi
 

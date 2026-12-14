@@ -361,6 +361,8 @@ Managed deployments add:
 - deployment health and backlog monitoring;
 - onboarding for security and platform teams.
 
+For managed Cowork VM testing, see the [sensor deployment and removal guide](scripts/cowork-edr/README.md).
+
 For deployment planning and organization onboarding, contact
 [michel@kontext.security](mailto:michel@kontext.security) or
 [book a conversation](https://calendar.superhuman.com/book/11W5Y8b5JsB8dOzQbd/YECs9).

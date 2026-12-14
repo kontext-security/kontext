@@ -37,6 +37,9 @@ param(
     [Parameter(Mandatory = $false)]
     [string]$PackageDir = 'C:\Program Files\Kontext\cowork-edr',
 
+    [Parameter(Mandatory = $true, ParameterSetName = 'RemoveSensor')]
+    [switch]$RemoveSensor,
+
     [Parameter(Mandatory = $true, ParameterSetName = 'Uninstall')]
     [switch]$Uninstall
 )
@@ -49,7 +52,22 @@ $PolicyRegPath = 'HKLM:\SOFTWARE\Policies\Claude'
 $ClaudeArgsDir = 'C:\Program Files\Claude\edr-integration'
 $ClaudeArgsFile = Join-Path $ClaudeArgsDir 'install.args'
 
-function Assert-NoReparsePointOnPath {
+$systemDrive = $env:SystemDrive
+if (-not $systemDrive) { $systemDrive = 'C:' }
+if (-not $PackageDir.StartsWith("$systemDrive\", [System.StringComparison]::OrdinalIgnoreCase) -or
+    $PackageDir.Length -le 3 -or $PackageDir.Substring(3) -match '[:/"%''*?<>|\[\]\x00-\x1f]|[. ](\\|$)' -or
+    [IO.Path]::GetFullPath($PackageDir) -ne $PackageDir) {
+    throw 'PackageDir must be a canonical absolute directory on the system drive.'
+}
+
+$trustedSids = @(
+    'S-1-5-18',
+    'S-1-5-32-544',
+    'S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464'
+)
+$writeRights = [Security.AccessControl.FileSystemRights]'Write, Delete, DeleteSubdirectoriesAndFiles, ChangePermissions, TakeOwnership'
+
+function Assert-SafeStagePath {
     param([Parameter(Mandatory = $true)][string]$Path)
     $current = $Path
     while ($current -and $current.Length -gt 3) {
@@ -58,6 +76,18 @@ function Assert-NoReparsePointOnPath {
             if ($item.Attributes -band [System.IO.FileAttributes]::ReparsePoint) {
                 throw "Path component '$current' is a symlink or junction (disallowed by Anthropic §3.7)."
             }
+            $acl = Get-Acl -LiteralPath $current
+            if ($acl.GetOwner([Security.Principal.SecurityIdentifier]).Value -notin $trustedSids) {
+                throw "Path component '$current' is not owned by an administrator or the system."
+            }
+            foreach ($rule in $acl.GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier])) {
+                if ($rule.AccessControlType -eq 'Allow' -and
+                    -not ($rule.PropagationFlags -band [Security.AccessControl.PropagationFlags]::InheritOnly) -and
+                    ($rule.FileSystemRights -band $writeRights) -and
+                    $rule.IdentityReference.Value -notin $trustedSids) {
+                    throw "Path component '$current' permits non-administrator writes."
+                }
+            }
         }
         $parent = Split-Path -Path $current -Parent
         if ($parent -eq $current) { break }
@@ -65,14 +95,45 @@ function Assert-NoReparsePointOnPath {
     }
 }
 
-if ($Uninstall) {
-    foreach ($name in @('coworkEDRIntegration', 'coworkEDRIntegrationVendor', 'coworkEDRIntegrationConfig')) {
-        if (Test-Path -LiteralPath $PolicyRegPath) {
-            Remove-ItemProperty -LiteralPath $PolicyRegPath -Name $name -ErrorAction SilentlyContinue
-        }
+$stagedArchive = Join-Path $PackageDir 'kontext-cowork-edr.tar.gz'
+$stagedSig = Join-Path $PackageDir 'kontext-cowork-edr.tar.gz.sig'
+foreach ($target in @($stagedArchive, $stagedSig, $ClaudeArgsFile)) {
+    Assert-SafeStagePath -Path $target
+    if (Test-Path -LiteralPath $target -PathType Container) {
+        throw "Expected a file at '$target'."
     }
-    if (Test-Path -LiteralPath $ClaudeArgsFile) {
-        Remove-Item -LiteralPath $ClaudeArgsFile -Force
+}
+
+if ($RemoveSensor) {
+    $policy = Get-ItemProperty -LiteralPath $PolicyRegPath
+    if ($policy.coworkEDRIntegrationVendor -ne $VendorId -or $policy.coworkEDRIntegration -ne $stagedArchive -or
+        -not (Test-Path -LiteralPath $stagedArchive -PathType Leaf) -or -not (Test-Path -LiteralPath $stagedSig -PathType Leaf)) {
+        throw 'Stage the signed Kontext package with removal support first.'
+    }
+    New-ItemProperty -LiteralPath $PolicyRegPath -Name 'coworkEDRIntegrationConfig' -Value '{"action":"uninstall"}' -PropertyType String -Force | Out-Null
+    Write-Host 'Fully quit Claude and start Cowork. Confirm the removal run before using -Uninstall.'
+    exit 0
+}
+
+if ($Uninstall) {
+    if (Test-Path -LiteralPath $PolicyRegPath) {
+        $key = Get-Item -LiteralPath $PolicyRegPath
+        $vendor = $key.GetValue('coworkEDRIntegrationVendor')
+        $archive = $key.GetValue('coworkEDRIntegration')
+        $names = $key.GetValueNames()
+        if ($vendor -or $archive -or $names -contains 'coworkEDRIntegrationConfig') {
+            if ($vendor -ne $VendorId -or $archive -ne $stagedArchive) {
+                throw 'The active Claude EDR policy does not match this Kontext package.'
+            }
+            foreach ($name in @('coworkEDRIntegrationConfig', 'coworkEDRIntegration', 'coworkEDRIntegrationVendor')) {
+                if ($names -contains $name) {
+                    Remove-ItemProperty -LiteralPath $PolicyRegPath -Name $name
+                }
+            }
+            if (Test-Path -LiteralPath $ClaudeArgsFile) {
+                Remove-Item -LiteralPath $ClaudeArgsFile -Force
+            }
+        }
     }
     foreach ($file in @('kontext-cowork-edr.tar.gz', 'kontext-cowork-edr.tar.gz.sig')) {
         $target = Join-Path $PackageDir $file
@@ -81,7 +142,7 @@ if ($Uninstall) {
         }
     }
     Write-Host "Removed Kontext Cowork EDR policy keys from $PolicyRegPath and staged files."
-    Write-Host "Note: Removing policy keys stops future VM installs; run uninstall.sh inside an existing VM to remove an already-installed sensor."
+    Write-Host 'Policy removal stops future installs only. For VM cleanup, run -RemoveSensor before -Uninstall.'
     exit 0
 }
 
@@ -96,15 +157,6 @@ if (-not (Test-Path -LiteralPath $EnrolmentTokenFile -PathType Leaf)) {
     throw "Missing enrolment token file: $EnrolmentTokenFile"
 }
 
-$systemDrive = $env:SystemDrive
-if (-not $systemDrive) { $systemDrive = 'C:' }
-if ($PackageDir -match '[/"%''\r\n]') {
-    throw "PackageDir must be a full Windows path with backslashes and no quotes, forward slashes, or environment variables: $PackageDir"
-}
-if (-not $PackageDir.StartsWith("$systemDrive\", [System.StringComparison]::OrdinalIgnoreCase)) {
-    throw "PackageDir must live on the Windows system drive ($systemDrive\): $PackageDir"
-}
-
 $cleanCloudUrl = $CloudUrl.Trim().TrimEnd('/')
 $uri = $null
 if (-not [System.Uri]::TryCreate($cleanCloudUrl, [System.UriKind]::Absolute, [ref]$uri) -or
@@ -114,7 +166,7 @@ if (-not [System.Uri]::TryCreate($cleanCloudUrl, [System.UriKind]::Absolute, [re
     $uri.Query -or
     $uri.Fragment -or
     ($uri.AbsolutePath -and $uri.AbsolutePath -ne '/')) {
-    throw "CloudUrl must be a plain https origin URL without path, query, or userinfo: $CloudUrl"
+    throw 'CloudUrl must be a plain https origin URL without path, query, or userinfo.'
 }
 
 $resolvedEnrolmentTokenFile = (Resolve-Path -LiteralPath $EnrolmentTokenFile).ProviderPath
@@ -143,22 +195,21 @@ if ($configByteLen -gt 32768) {
 }
 
 # Stage archive and signature under Program Files (ordinary users have read, no write).
-Assert-NoReparsePointOnPath -Path $PackageDir
 New-Item -ItemType Directory -Force -Path $PackageDir | Out-Null
-Assert-NoReparsePointOnPath -Path $PackageDir
+Assert-SafeStagePath -Path $PackageDir
 
-$stagedArchive = Join-Path $PackageDir 'kontext-cowork-edr.tar.gz'
-$stagedSig = Join-Path $PackageDir 'kontext-cowork-edr.tar.gz.sig'
 Copy-Item -LiteralPath $ArchivePath -Destination $stagedArchive -Force
 Copy-Item -LiteralPath $SignaturePath -Destination $stagedSig -Force
+Assert-SafeStagePath -Path $stagedArchive
+Assert-SafeStagePath -Path $stagedSig
 
 # Stage optional Windows install.args strictly as ASCII with no BOM (§3.7 item 6).
 if ($cleanHostRef) {
-    Assert-NoReparsePointOnPath -Path $ClaudeArgsDir
     New-Item -ItemType Directory -Force -Path $ClaudeArgsDir | Out-Null
-    Assert-NoReparsePointOnPath -Path $ClaudeArgsDir
+    Assert-SafeStagePath -Path $ClaudeArgsDir
     $ascii = New-Object System.Text.ASCIIEncoding
     [System.IO.File]::WriteAllText($ClaudeArgsFile, $cleanHostRef, $ascii)
+    Assert-SafeStagePath -Path $ClaudeArgsFile
 } elseif (Test-Path -LiteralPath $ClaudeArgsFile) {
     Remove-Item -LiteralPath $ClaudeArgsFile -Force
 }

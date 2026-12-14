@@ -14,6 +14,7 @@ import (
 // health without root access or exposing any secrets/tokens.
 type StatusSnapshot struct {
 	State          string
+	LocalReady     bool
 	Version        string
 	Arch           string
 	PID            int
@@ -68,8 +69,9 @@ func (w *StatusWriter) writeLocked() {
 		return
 	}
 	content := fmt.Sprintf(
-		"state=%s\nversion=%s\narch=%s\npid=%d\nuid=%d\ngid=%d\nhost_ref=%s\ninstallation_id=%s\nevents_decoded=%d\nbatches_sent=%d\nevents_sent=%d\nlast_error=%s\nupdated_at=%s\n",
+		"state=%s\nlocal_ready=%t\nversion=%s\narch=%s\npid=%d\nuid=%d\ngid=%d\nhost_ref=%s\ninstallation_id=%s\nevents_decoded=%d\nbatches_sent=%d\nevents_sent=%d\nlast_error=%s\nupdated_at=%s\n",
 		w.cur.State,
+		w.cur.LocalReady,
 		w.cur.Version,
 		w.cur.Arch,
 		w.cur.PID,
