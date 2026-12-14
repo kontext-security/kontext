@@ -20,6 +20,43 @@ sensor_running() {
     return 1
 }
 
+retire_previous_state() {
+    record="$ETC/service.env"
+    [ ! -L "$record" ] || return 1
+    [ -e "$record" ] || return 0
+    [ -f "$record" ] || return 1
+    IFS= read -r line < "$record" || return 1
+    case "$line" in
+        "KONTEXT_COWORK_STATE_DIR=$STATE") return 0 ;;
+        KONTEXT_COWORK_STATE_DIR=/*/kontext-cowork) previous=${line#*=} ;;
+        *) return 1 ;;
+    esac
+    operation='
+        set -eu
+        cd -P "$1"
+        [ "$(pwd -P)" = "$1" ] || exit 1
+        if [ "$3" = remove ]; then
+            rm -f installation-id credentials.json
+            exit 0
+        fi
+        for name in installation-id credentials.json; do
+            [ ! -L "$name" ] || exit 1
+            [ -e "$name" ] || continue
+            [ -f "$name" ] && [ ! -e "$2/$name" ] && [ ! -L "$2/$name" ] || exit 1
+        done
+        for name in installation-id credentials.json; do
+            [ -f "$name" ] || continue
+            mv -n "$name" "$2/$name"
+            [ ! -e "$name" ] || exit 1
+        done
+    '
+    if command -v runuser >/dev/null 2>&1; then
+        timeout 10s runuser -u kontext-cowork -- /bin/sh -c "$operation" sh "$previous" "$STATE" "$1"
+    else
+        timeout 10s su -s /bin/sh kontext-cowork -c "$operation" sh "$previous" "$STATE" "$1"
+    fi
+}
+
 if [ -d /run/systemd/system ] && [ -f "$UNIT_PATH" ]; then
     systemctl stop kontext-cowork.service
     case "$(systemctl is-enabled kontext-cowork.service 2>/dev/null || true)" in
@@ -47,6 +84,11 @@ if [ -f "$ETC/sensor.pid" ]; then
     esac
     rm -f "$ETC/sensor.pid"
 fi
+if ! retire_previous_state "${1:-remove}" 2>/dev/null; then
+    echo "Could not safely retire previous Cowork sensor state" >&2
+    exit 3
+fi
+rm -f "$ETC/service.env" "$ETC/service.env.new"
 if [ "${1:-}" = "--stop-only" ]; then
     exit 0
 fi

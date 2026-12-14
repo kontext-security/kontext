@@ -423,6 +423,53 @@ func TestShipperCredentialLifecycle(t *testing.T) {
 	}
 }
 
+func TestShutdownFlushDuringRenewalWindow(t *testing.T) {
+	for _, scenario := range []struct {
+		name          string
+		remaining     time.Duration
+		renewRequired bool
+		wantUploads   int32
+	}{
+		{"near expiry", time.Hour, false, 1},
+		{"expired", -time.Minute, false, 0},
+		{"replacement required", time.Hour, true, 0},
+	} {
+		t.Run(scenario.name, func(t *testing.T) {
+			var uploads atomic.Int32
+			server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+				if request.URL.Path != BatchEndpoint {
+					t.Error("shutdown attempted enrolment")
+				}
+				uploads.Add(1)
+				writer.WriteHeader(http.StatusAccepted)
+			}))
+			defer server.Close()
+			now := time.Now().UTC()
+			queue := NewQueue(4, 2)
+			queue.Enqueue(Event{Kind: EventKindExec, Comm: "id"})
+			shipper, err := NewShipper(ShipperOptions{
+				Enroll:   EnrollConfig{CloudURL: server.URL, AllowHTTPLoopback: true, EnrolmentToken: "synthetic"},
+				StateDir: t.TempDir(), Queue: queue, HTTPClient: server.Client(),
+				Now: func() time.Time { return now },
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			shipper.creds = &Credentials{CloudURL: server.URL, ClientSecret: "synthetic", ExpiresAt: now.Add(scenario.remaining).Format(time.RFC3339)}
+			shipper.renewRequired = scenario.renewRequired
+			shipper.nextRetryAt = now.Add(time.Second)
+			ctx, cancel := context.WithCancel(t.Context())
+			cancel()
+			if err := shipper.Run(ctx); err != nil {
+				t.Fatal(err)
+			}
+			if uploads.Load() != scenario.wantUploads || queue.Len() != 1-int(scenario.wantUploads) {
+				t.Fatalf("shutdown uploads=%d queued=%d", uploads.Load(), queue.Len())
+			}
+		})
+	}
+}
+
 func TestQueuePopBatchAccountsForJSONEscaping(t *testing.T) {
 	q := NewQueue(64, 50)
 	// '<' expands 6x to '\u003c' under Go's encoding/json; 16 * 16,000 raw bytes would

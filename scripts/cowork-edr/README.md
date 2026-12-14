@@ -24,7 +24,9 @@ Deploy the cloud migration and API supporting renewal and drop reports first. On
 
 Pass the private token file to the host helper. Protect the resulting profile as a credential. Fully quit Claude, relaunch it and start Cowork. Export **Help → Troubleshooting → Generate Diagnostic Report** and check the new entry in `cowork-edr-integration.txt`. A successful install confirms local startup. Check **Settings → Raw Logs** separately for ingestion.
 
-The sensor renews within six hours of expiry using its current secret and the configured enrolment token. An expired enrolment token can only continue an existing, still-valid seat on that token. When rotating, deploy an active replacement in the same workspace with matching ownership and available capacity. Restart Cowork, verify new events, then retire the previous token. A VM offline past both expirations needs a fresh enrolment token. Revoked credentials cannot renew. A generic authorization error keeps the bounded queue and backs off.
+The sensor renews within six hours of expiry using its current secret and the configured enrolment token. When rotating, deploy an active replacement in the same workspace with matching ownership and available capacity. Restart Cowork, verify new events, then retire the previous token.
+
+An expired enrolment token cannot register a new VM. An existing VM can still renew with the same token while its installation credential is valid. For seven days after that credential expires, a previously active VM can recover with both original credentials if a seat is available. After that, distribute a fresh enrolment token. Expired credentials cannot upload. Revoked credentials cannot renew. A generic authorization error keeps the bounded queue and backs off.
 
 Each sensor run reports its cumulative user-space and kernel drops when the total increases. A zero report leaves the server total unchanged. The server retains the largest report for each installation and run, including heartbeat reports. Raw Logs sums the retained reports across event kinds. Older test packages sent deltas, so their totals may be understated.
 

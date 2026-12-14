@@ -337,7 +337,7 @@ func (s *Shipper) Run(ctx context.Context) error {
 		case <-ctx.Done():
 			flushCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 			defer cancel()
-			if !s.needsEnrolment(s.opts.Now()) {
+			if s.usableCredential(s.opts.Now()) {
 				_ = s.flushAll(flushCtx, 3)
 			}
 			return nil
@@ -466,6 +466,7 @@ func (s *Shipper) enrol(ctx context.Context) error {
 
 	if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {
 		// Fail closed with max backoff on rejected enrolment token.
+		s.renewRequired = true
 		s.backoff = s.opts.MaxBackoff
 		return fmt.Errorf("enrolment rejected (HTTP %d)", resp.StatusCode)
 	}

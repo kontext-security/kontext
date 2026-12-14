@@ -84,8 +84,6 @@ else
     rm -f "$ETC/host-ref"
 fi
 
-rm -f "$ETC/service.env" "$ETC/service.env.new"
-
 # Clean up any legacy hook drop-in from earlier internal prototypes.
 rm -f "$LEGACY_HOOK"
 
@@ -103,6 +101,15 @@ read_sensor_status() {
     else
         timeout 2s su -s /bin/sh "$SENSOR_USER" -c 'head -c 2048 /run/kontext-cowork/status.txt'
     fi
+}
+
+report_startup_failure() {
+    status=$(read_sensor_status 2>/dev/null) || return 0
+    phase=$(printf '%s\n' "$status" | head -n 1)
+    case "$phase" in
+        state=starting|state=config_error|state=bpf_error|state=privdrop_error|state=shipper_error)
+            printf 'Kontext Cowork sensor %s\n' "$phase" >&2 ;;
+    esac
 }
 
 wait_for_ready() {
@@ -132,6 +139,7 @@ if [ -d /run/systemd/system ]; then
         ! wait_for_ready "$sensor_pid" ||
         ! systemctl is-active --quiet kontext-cowork.service ||
         [ "$(systemctl show --property MainPID --value kontext-cowork.service)" != "$sensor_pid" ]; then
+        report_startup_failure
         systemctl show -p ActiveState -p Result -p ExecMainStatus kontext-cowork.service >&2 || true
         systemctl stop kontext-cowork.service || true
         die "kontext-cowork.service did not reach local readiness" 4
@@ -160,6 +168,7 @@ else
     printf '%s\n' "$sensor_pid" > "$ETC/sensor.pid"
     chmod 0644 "$ETC/sensor.pid"
     if ! wait_for_ready "$sensor_pid"; then
+        report_startup_failure
         /bin/sh "$HERE/uninstall.sh" --stop-only
         die "kontext-cowork-sensor did not reach local readiness" 4
     fi

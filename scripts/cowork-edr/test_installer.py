@@ -90,6 +90,55 @@ class InstallerTest(unittest.TestCase):
     def test_startup_is_not_ready(self):
         self.assertEqual(self.install("pid=4321\nstate=starting\nlocal_ready=true").returncode, 4)
 
+    def test_only_known_failure_phase_is_reported(self):
+        result = self.install("state=bpf_error\npid=4321\nlast_error=untrusted detail")
+        self.assertEqual(result.returncode, 4)
+        self.assertIn("state=bpf_error", result.stderr)
+        self.assertNotIn("untrusted detail", result.stderr)
+
+    def previous_state(self):
+        previous = self.root / "volume/kontext-cowork"
+        previous.mkdir(parents=True)
+        (previous / "installation-id").write_text("old identity")
+        (previous / "credentials.json").write_text("synthetic")
+        (previous / "unrelated").touch()
+        record = self.root / "etc/kontext-cowork/service.env"
+        record.parent.mkdir()
+        record.write_text(f"KONTEXT_COWORK_STATE_DIR={previous}\n")
+        return previous, record
+
+    def test_upgrade_transfers_previous_identity_once(self):
+        previous, record = self.previous_state()
+        result = self.install("pid=4321\nstate=ready\nlocal_ready=true")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertFalse(record.exists())
+        self.assertEqual((self.state / "installation-id").read_text(), "old identity")
+        self.assertEqual((self.state / "credentials.json").read_text(), "synthetic")
+        self.assertEqual(list(previous.iterdir()), [previous / "unrelated"])
+
+    def test_conflicting_state_is_preserved(self):
+        previous, record = self.previous_state()
+        (self.state / "credentials.json").write_text("different")
+        self.assertEqual(self.install().returncode, 3)
+        self.assertTrue(record.exists())
+        self.assertTrue((previous / "installation-id").exists())
+        self.assertEqual((self.state / "credentials.json").read_text(), "different")
+
+    def test_migration_refuses_symlinked_credentials(self):
+        previous, record = self.previous_state()
+        (previous / "credentials.json").unlink()
+        (previous / "credentials.json").symlink_to(self.config)
+        self.assertEqual(self.install().returncode, 3)
+        self.assertTrue(record.exists())
+        self.assertFalse((self.state / "installation-id").exists())
+
+    def test_managed_removal_cleans_only_known_previous_state(self):
+        previous, record = self.previous_state()
+        self.config.write_text('{"action":"uninstall"}')
+        self.assertEqual(self.install().returncode, 0)
+        self.assertFalse(record.exists())
+        self.assertEqual(list(previous.iterdir()), [previous / "unrelated"])
+
     def test_local_initialization_required(self):
         self.assertEqual(self.install("pid=4321\nstate=degraded\nlocal_ready=false").returncode, 4)
 
