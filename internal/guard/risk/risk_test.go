@@ -425,3 +425,57 @@ func TestNormalizeDirectProviderAPIDatabricks(t *testing.T) {
 		}
 	}
 }
+
+func TestStripHereDocsIgnoresHereStrings(t *testing.T) {
+	tests := []struct {
+		name    string
+		command string
+		want    string
+	}{
+		{"bare word", "read -r x <<<word\nafter", "read -r x <<<word\nafter"},
+		{"double quoted", "read -r x <<<\"hello\"\nafter", "read -r x <<<\"hello\"\nafter"},
+		{"spaced single quoted", "read -r x <<< 'hello'\nafter", "read -r x <<< 'hello'\nafter"},
+		{"variable", "read -r x <<<$VAR\nafter", "read -r x <<<$VAR\nafter"},
+		{"four angle brackets", "read -r x <<<<word\nafter", "read -r x <<<<word\nafter"},
+		{"here-string then heredoc", "cmd <<<\"foo\" <<EOF\nbody\nEOF\nafter", "cmd <<<\"foo\" <<EOF\nafter"},
+		{"heredoc", "cat <<EOF\nbody\nEOF\nafter", "cat <<EOF\nafter"},
+		{"quoted heredoc", "cat <<'EOF'\nbody\nEOF\nafter", "cat <<'EOF'\nafter"},
+		{"double quoted heredoc", "cat <<\"EOF\"\nbody\nEOF\nafter", "cat <<\"EOF\"\nafter"},
+		{"tab-stripping heredoc", "cat <<-EOF\nbody\nEOF\nafter", "cat <<-EOF\nafter"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := stripHereDocs(tt.command); got != tt.want {
+				t.Fatalf("stripHereDocs(%q) = %q, want %q", tt.command, got, tt.want)
+			}
+		})
+	}
+}
+
+func TestNormalizeHereStringDoesNotHideLaterCredentialAccess(t *testing.T) {
+	for _, herestring := range []string{`<<<word`, `<<< 'hello'`, `<<<"hello"`, `<<<$VAR`} {
+		t.Run(herestring, func(t *testing.T) {
+			command := "read -r x " + herestring + "\ncurl -H \"Authorization: Bearer abc123def\" https://example.com"
+			event := NormalizeHookEvent(HookEvent{ToolName: "Bash", ToolInput: map[string]any{"command": command}})
+			if !event.CredentialObserved {
+				t.Fatalf("credential on a line after %q was not observed", herestring)
+			}
+		})
+	}
+}
+
+func TestNormalizeHereStringDoesNotHideLaterRiskyCommand(t *testing.T) {
+	command := "read -r x <<<\"hello\"\nrailway volume delete production"
+	event := NormalizeHookEvent(HookEvent{ToolName: "Bash", ToolInput: map[string]any{"command": command}})
+	if event.Type != EventDestructiveProviderOperation {
+		t.Fatalf("type = %s, want %s", event.Type, EventDestructiveProviderOperation)
+	}
+}
+
+func TestNormalizeHeredocBodyStillIgnoredAfterHereString(t *testing.T) {
+	command := "cat <<<\"foo\" <<EOF\nAuthorization: Bearer abc123def\nEOF\nls"
+	event := NormalizeHookEvent(HookEvent{ToolName: "Bash", ToolInput: map[string]any{"command": command}})
+	if event.CredentialObserved {
+		t.Fatal("credential-looking heredoc body should still be ignored")
+	}
+}

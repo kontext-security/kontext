@@ -516,10 +516,25 @@ func stripHereDocs(command string) string {
 	return strings.Join(out, "\n")
 }
 
+// heredocMarker returns the terminator of a heredoc opened on line, or "".
+// Runs of three or more "<" are here-strings (<<<word), which take no body, so
+// they are skipped whole and scanning continues for a later "<<".
 func heredocMarker(line string) string {
-	idx := strings.Index(line, "<<")
-	if idx < 0 {
-		return ""
+	idx := 0
+	for {
+		next := strings.Index(line[idx:], "<<")
+		if next < 0 {
+			return ""
+		}
+		idx += next
+		run := 2
+		for idx+run < len(line) && line[idx+run] == '<' {
+			run++
+		}
+		if run == 2 {
+			break
+		}
+		idx += run
 	}
 	marker := strings.TrimSpace(line[idx+2:])
 	marker = strings.TrimPrefix(marker, "-")
