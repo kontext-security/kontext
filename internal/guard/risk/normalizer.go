@@ -517,50 +517,94 @@ func stripHereDocs(command string) string {
 }
 
 // heredocMarker returns the terminator of a heredoc opened on line, or "".
-// Quoted text, shell comments, and here-strings (runs of three or more "<")
-// are skipped so a quoted or commented "<<" cannot swallow subsequent lines.
+// Quoted text (outside nested $(...) command substitutions), shell comments at
+// word boundaries, and here-strings (runs of three or more "<") are skipped so
+// a quoted or commented "<<" cannot swallow subsequent lines.
 func heredocMarker(line string) string {
+	type scanCtx uint8
+	const (
+		ctxNormal scanCtx = iota
+		ctxSingle
+		ctxDouble
+		ctxCmdSubst
+		ctxParen
+	)
+
+	stack := []scanCtx{ctxNormal}
+	inWord := false
 	idx := -1
-	inSingle := false
-	inDouble := false
+
 	for i := 0; i < len(line); i++ {
 		c := line[i]
-		if inSingle {
+		top := stack[len(stack)-1]
+		switch top {
+		case ctxSingle:
 			if c == '\'' {
-				inSingle = false
+				stack = stack[:len(stack)-1]
 			}
-			continue
-		}
-		if inDouble {
+		case ctxDouble:
 			if c == '\\' && i+1 < len(line) {
 				i++
 			} else if c == '"' {
-				inDouble = false
-			}
-			continue
-		}
-		switch c {
-		case '\\':
-			if i+1 < len(line) {
+				stack = stack[:len(stack)-1]
+			} else if c == '$' && i+1 < len(line) && line[i+1] == '(' {
+				stack = append(stack, ctxCmdSubst)
+				inWord = false
 				i++
 			}
-		case '\'':
-			inSingle = true
-		case '"':
-			inDouble = true
-		case '#':
-			if i == 0 || line[i-1] == ' ' || line[i-1] == '\t' || line[i-1] == ';' || line[i-1] == '&' || line[i-1] == '|' {
-				return ""
-			}
-		case '<':
-			run := 1
-			for i+run < len(line) && line[i+run] == '<' {
-				run++
-			}
-			if run == 2 {
-				idx = i
-			} else {
-				i += run - 1
+		default:
+			switch c {
+			case '\\':
+				if i+1 < len(line) {
+					i++
+				}
+				inWord = true
+			case '\'':
+				stack = append(stack, ctxSingle)
+				inWord = true
+			case '"':
+				stack = append(stack, ctxDouble)
+				inWord = true
+			case '$':
+				if i+1 < len(line) && line[i+1] == '(' {
+					stack = append(stack, ctxCmdSubst)
+					inWord = false
+					i++
+				} else {
+					inWord = true
+				}
+			case '(':
+				if top == ctxCmdSubst || top == ctxParen {
+					stack = append(stack, ctxParen)
+				}
+				inWord = false
+			case ')':
+				if top == ctxCmdSubst || top == ctxParen {
+					stack = stack[:len(stack)-1]
+					inWord = top == ctxCmdSubst && len(stack) > 0 && stack[len(stack)-1] != ctxDouble
+				} else {
+					inWord = false
+				}
+			case ' ', '\t', ';', '&', '|':
+				inWord = false
+			case '#':
+				if !inWord {
+					return ""
+				}
+				inWord = true
+			case '<':
+				run := 1
+				for i+run < len(line) && line[i+run] == '<' {
+					run++
+				}
+				if run == 2 {
+					idx = i
+				} else {
+					i += run - 1
+					inWord = false
+				}
+			default:
+				inWord = true
 			}
 		}
 		if idx >= 0 {

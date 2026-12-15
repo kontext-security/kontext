@@ -447,6 +447,10 @@ func TestStripHereDocsIgnoresHereStrings(t *testing.T) {
 		{"quoted heredoc", "cat <<'EOF'\nbody\nEOF\nafter", "cat <<'EOF'\nafter"},
 		{"double quoted heredoc", "cat <<\"EOF\"\nbody\nEOF\nafter", "cat <<\"EOF\"\nafter"},
 		{"tab-stripping heredoc", "cat <<-EOF\nbody\nEOF\nafter", "cat <<-EOF\nafter"},
+		{"heredoc inside quoted command substitution", "message=\"$(cat <<'EOF'\nexample <<NEVER\nEOF\n)\"\nrailway volume delete production", "message=\"$(cat <<'EOF'\n)\"\nrailway volume delete production"},
+		{"quoted heredoc inside command substitution", "echo \"$(echo '<<EOF')\"\nafter", "echo \"$(echo '<<EOF')\"\nafter"},
+		{"commented heredoc at word boundary", "echo hi # <<EOF\nafter", "echo hi # <<EOF\nafter"},
+		{"escaped space before hash is not a comment", ": a\\ #b <<'EOF'\nbody\nEOF\nafter", ": a\\ #b <<'EOF'\nafter"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -490,5 +494,21 @@ func TestNormalizeHeredocBodyStillIgnoredAfterHereString(t *testing.T) {
 	event := NormalizeHookEvent(HookEvent{ToolName: "Bash", ToolInput: map[string]any{"command": command}})
 	if event.CredentialObserved {
 		t.Fatal("credential-looking heredoc body should still be ignored")
+	}
+}
+
+func TestNormalizeHeredocInsideQuotedCommandSubstitutionKeepsFollowingRisk(t *testing.T) {
+	command := "message=\"$(cat <<'EOF'\nexample <<NEVER\nEOF\n)\"\nrailway volume delete production"
+	event := NormalizeHookEvent(HookEvent{ToolName: "Bash", ToolInput: map[string]any{"command": command}})
+	if event.Type != EventDestructiveProviderOperation {
+		t.Fatalf("type = %s, want %s", event.Type, EventDestructiveProviderOperation)
+	}
+}
+
+func TestNormalizeEscapedSpaceBeforeHashStillStripsHeredocBody(t *testing.T) {
+	command := ": a\\ #b <<'EOF'\nrailway volume delete production\nEOF"
+	event := NormalizeHookEvent(HookEvent{ToolName: "Bash", ToolInput: map[string]any{"command": command}})
+	if event.Type == EventDestructiveProviderOperation {
+		t.Fatalf("heredoc body after escaped-space # word should be ignored, got %s", event.Type)
 	}
 }
