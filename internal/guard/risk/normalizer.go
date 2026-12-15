@@ -499,10 +499,12 @@ func commandRiskText(command string) string {
 func stripHereDocs(command string) string {
 	lines := strings.Split(command, "\n")
 	out := make([]string, 0, len(lines))
+	var sc heredocScanner
+	sc.reset()
 	for i := 0; i < len(lines); i++ {
 		line := lines[i]
 		out = append(out, line)
-		marker := heredocMarker(line)
+		marker := sc.scanLine(line)
 		if marker == "" {
 			continue
 		}
@@ -516,40 +518,70 @@ func stripHereDocs(command string) string {
 	return strings.Join(out, "\n")
 }
 
-// heredocMarker returns the terminator of a heredoc opened on line, or "".
-// Quoted text (outside nested $(...) command substitutions), shell comments at
-// word boundaries, and here-strings (runs of three or more "<") are skipped so
-// a quoted or commented "<<" cannot swallow subsequent lines.
-func heredocMarker(line string) string {
-	type scanCtx uint8
-	const (
-		ctxNormal scanCtx = iota
-		ctxSingle
-		ctxDouble
-		ctxCmdSubst
-		ctxParen
-	)
+type scanCtx uint8
 
-	stack := []scanCtx{ctxNormal}
-	inWord := false
+const (
+	ctxNormal   scanCtx = iota
+	ctxSingle           // '...'
+	ctxAnsi             // $'...' (backslash escapes, including \')
+	ctxDouble           // "..."
+	ctxCmdSubst         // $(...)
+	ctxParen            // ( ... ) nested inside $(...)
+	ctxBacktick         // `...`
+)
+
+// heredocScanner tracks shell lexical context across physical lines, so a
+// quote, $'...', $(...) or backtick substitution that spans lines keeps its
+// meaning on the next line.
+type heredocScanner struct {
+	stack  []scanCtx
+	inWord bool
+}
+
+func (s *heredocScanner) reset() {
+	s.stack = []scanCtx{ctxNormal}
+	s.inWord = false
+}
+
+func (s *heredocScanner) push(c scanCtx) { s.stack = append(s.stack, c) }
+func (s *heredocScanner) pop()           { s.stack = s.stack[:len(s.stack)-1] }
+
+// scanLine advances the scanner over one physical line and returns the
+// terminator of a heredoc opened on it, or "". Quoted text, shell comments at
+// word boundaries, and here-strings (runs of three or more "<") are skipped so
+// a quoted or commented "<<" cannot swallow subsequent lines. Command
+// substitutions ($(...) and backticks) are command context even inside
+// double quotes.
+func (s *heredocScanner) scanLine(line string) string {
 	idx := -1
+	continued := false
 
 	for i := 0; i < len(line); i++ {
 		c := line[i]
-		top := stack[len(stack)-1]
+		top := s.stack[len(s.stack)-1]
 		switch top {
 		case ctxSingle:
 			if c == '\'' {
-				stack = stack[:len(stack)-1]
+				s.pop()
+			}
+		case ctxAnsi:
+			if c == '\\' {
+				i++
+			} else if c == '\'' {
+				s.pop()
 			}
 		case ctxDouble:
-			if c == '\\' && i+1 < len(line) {
+			switch {
+			case c == '\\':
 				i++
-			} else if c == '"' {
-				stack = stack[:len(stack)-1]
-			} else if c == '$' && i+1 < len(line) && line[i+1] == '(' {
-				stack = append(stack, ctxCmdSubst)
-				inWord = false
+			case c == '"':
+				s.pop()
+			case c == '`':
+				s.push(ctxBacktick)
+				s.inWord = false
+			case c == '$' && i+1 < len(line) && line[i+1] == '(':
+				s.push(ctxCmdSubst)
+				s.inWord = false
 				i++
 			}
 		default:
@@ -557,70 +589,118 @@ func heredocMarker(line string) string {
 			case '\\':
 				if i+1 < len(line) {
 					i++
-				}
-				inWord = true
-			case '\'':
-				stack = append(stack, ctxSingle)
-				inWord = true
-			case '"':
-				stack = append(stack, ctxDouble)
-				inWord = true
-			case '$':
-				if i+1 < len(line) && line[i+1] == '(' {
-					stack = append(stack, ctxCmdSubst)
-					inWord = false
-					i++
 				} else {
-					inWord = true
+					continued = true
+				}
+				s.inWord = true
+			case '\'':
+				s.push(ctxSingle)
+				s.inWord = true
+			case '"':
+				s.push(ctxDouble)
+				s.inWord = true
+			case '`':
+				if top == ctxBacktick {
+					s.pop()
+					s.inWord = false
+				} else {
+					s.push(ctxBacktick)
+					s.inWord = false
+				}
+			case '$':
+				switch {
+				case i+1 < len(line) && line[i+1] == '(':
+					s.push(ctxCmdSubst)
+					s.inWord = false
+					i++
+				case i+1 < len(line) && line[i+1] == '\'':
+					s.push(ctxAnsi)
+					s.inWord = true
+					i++
+				default:
+					s.inWord = true
 				}
 			case '(':
 				if top == ctxCmdSubst || top == ctxParen {
-					stack = append(stack, ctxParen)
+					s.push(ctxParen)
 				}
-				inWord = false
+				s.inWord = false
 			case ')':
 				if top == ctxCmdSubst || top == ctxParen {
-					stack = stack[:len(stack)-1]
-					inWord = top == ctxCmdSubst && len(stack) > 0 && stack[len(stack)-1] != ctxDouble
+					s.pop()
+					s.inWord = top == ctxCmdSubst && s.stack[len(s.stack)-1] != ctxDouble
 				} else {
-					inWord = false
+					s.inWord = false
 				}
 			case ' ', '\t', ';', '&', '|':
-				inWord = false
+				s.inWord = false
 			case '#':
-				if !inWord {
-					return ""
+				if !s.inWord {
+					// Comment: ignore the rest of this physical line.
+					return s.finishLine(idx, line, continued)
 				}
-				inWord = true
 			case '<':
 				run := 1
 				for i+run < len(line) && line[i+run] == '<' {
 					run++
 				}
-				if run == 2 {
+				if run == 2 && idx < 0 {
 					idx = i
 				} else {
-					i += run - 1
-					inWord = false
+					s.inWord = false
 				}
+				i += run - 1
 			default:
-				inWord = true
+				s.inWord = true
 			}
 		}
-		if idx >= 0 {
-			break
+	}
+	return s.finishLine(idx, line, continued)
+}
+
+// finishLine applies the end-of-line newline (a command separator unless the
+// line ends in a backslash continuation or inside a quote) and extracts the
+// heredoc terminator, if one was found.
+func (s *heredocScanner) finishLine(idx int, line string, continued bool) string {
+	switch s.stack[len(s.stack)-1] {
+	case ctxSingle, ctxAnsi, ctxDouble:
+	default:
+		if !continued {
+			s.inWord = false
 		}
 	}
 	if idx < 0 {
 		return ""
 	}
-	marker := strings.TrimSpace(line[idx+2:])
-	marker = strings.TrimPrefix(marker, "-")
-	marker = strings.Trim(marker, `"'`)
-	if marker == "" || strings.ContainsAny(marker, " \t") {
-		return ""
+	return heredocWord(line[idx+2:])
+}
+
+// heredocWord extracts the delimiter word that follows "<<" (and an optional
+// "-"), with quotes removed. It returns "" when no usable word is present.
+func heredocWord(rest string) string {
+	rest = strings.TrimLeft(strings.TrimPrefix(rest, "-"), " \t")
+	var b strings.Builder
+	for i := 0; i < len(rest); i++ {
+		switch c := rest[i]; c {
+		case '\\':
+			if i+1 < len(rest) {
+				i++
+				b.WriteByte(rest[i])
+			}
+		case '\'', '"':
+			end := strings.IndexByte(rest[i+1:], c)
+			if end < 0 {
+				return ""
+			}
+			b.WriteString(rest[i+1 : i+1+end])
+			i += end + 1
+		case ' ', '\t', ';', '&', '|', '(', ')', '<', '>', '`':
+			return strings.TrimSpace(b.String())
+		default:
+			b.WriteByte(c)
+		}
 	}
-	return marker
+	return strings.TrimSpace(b.String())
 }
 
 func stripQuotedText(value string) string {

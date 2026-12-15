@@ -451,6 +451,15 @@ func TestStripHereDocsIgnoresHereStrings(t *testing.T) {
 		{"quoted heredoc inside command substitution", "echo \"$(echo '<<EOF')\"\nafter", "echo \"$(echo '<<EOF')\"\nafter"},
 		{"commented heredoc at word boundary", "echo hi # <<EOF\nafter", "echo hi # <<EOF\nafter"},
 		{"escaped space before hash is not a comment", ": a\\ #b <<'EOF'\nbody\nEOF\nafter", ": a\\ #b <<'EOF'\nafter"},
+		{"quoted argument spanning lines before heredoc", ": \"first\nsecond\" <<'EOF'\nbody\nEOF\nafter", ": \"first\nsecond\" <<'EOF'\nafter"},
+		{"heredoc marker inside multi-line double quote", "echo \"first\nsecond <<'EOF'\"\nafter", "echo \"first\nsecond <<'EOF'\"\nafter"},
+		{"heredoc marker inside multi-line single quote", "echo 'first\nsecond <<EOF'\nafter", "echo 'first\nsecond <<EOF'\nafter"},
+		{"heredoc marker inside multi-line ANSI-C quote", "echo $'first\nsecond <<EOF'\nafter", "echo $'first\nsecond <<EOF'\nafter"},
+		{"ANSI-C escaped apostrophe before heredoc", ": $'can\\'t' <<'EOF'\nexample <<NEVER\nEOF\nafter", ": $'can\\'t' <<'EOF'\nafter"},
+		{"ANSI-C escaped backslash closes quote", ": $'x\\\\' <<'EOF'\nbody\nEOF\nafter", ": $'x\\\\' <<'EOF'\nafter"},
+		{"backtick substitution inside double quotes", "x=\"`cat <<'EOF'`\"\nexample <<NEVER\nEOF\nafter", "x=\"`cat <<'EOF'`\"\nafter"},
+		{"escaped backtick inside double quotes is data", "x=\"\\`<<'EOF'\\`\"\nafter", "x=\"\\`<<'EOF'\\`\"\nafter"},
+		{"bare backtick substitution", "`echo <<'EOF'`\nbody\nEOF\nafter", "`echo <<'EOF'`\nafter"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -510,5 +519,21 @@ func TestNormalizeEscapedSpaceBeforeHashStillStripsHeredocBody(t *testing.T) {
 	event := NormalizeHookEvent(HookEvent{ToolName: "Bash", ToolInput: map[string]any{"command": command}})
 	if event.Type == EventDestructiveProviderOperation {
 		t.Fatalf("heredoc body after escaped-space # word should be ignored, got %s", event.Type)
+	}
+}
+
+func TestNormalizeAnsiCEscapedApostropheKeepsFollowingRisk(t *testing.T) {
+	command := ": $'can\\'t' <<'EOF'\nexample <<NEVER\nEOF\nrailway volume delete production"
+	event := NormalizeHookEvent(HookEvent{ToolName: "Bash", ToolInput: map[string]any{"command": command}})
+	if event.Type != EventDestructiveProviderOperation {
+		t.Fatalf("type = %s, want %s", event.Type, EventDestructiveProviderOperation)
+	}
+}
+
+func TestNormalizeMultiLineQuoteBeforeHeredocStripsBody(t *testing.T) {
+	command := ": \"first\nsecond\" <<'EOF'\ndelete production database\nEOF"
+	event := NormalizeHookEvent(HookEvent{ToolName: "Bash", ToolInput: map[string]any{"command": command}})
+	if event.Type == EventDestructiveProviderOperation {
+		t.Fatalf("heredoc body after multi-line quoted argument should be ignored, got %s", event.Type)
 	}
 }
