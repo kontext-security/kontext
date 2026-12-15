@@ -465,7 +465,15 @@ func TestStripHereDocsIgnoresHereStrings(t *testing.T) {
 		{"substitution-shaped delimiter fails closed", ": <<$(marker)\nbody\n$(marker)\nafter", ": <<$(marker)\nbody\n$(marker)\nafter"},
 		{"parse error after quoted heredoc fails closed", "echo \"<<EOF\"\nrailway volume delete production\nEOF\n(", "echo \"<<EOF\"\nrailway volume delete production\nEOF\n("},
 		{"hash after quoted substitution is not a comment", ": \"$(true)\"#b <<'EOF'\nbody\nEOF\nafter", ": \"$(true)\"#b <<'EOF'\nafter"},
-		{"empty heredoc", "cat <<'EOF'\nEOF\nafter", "cat <<'EOF'\nEOF\nafter"},
+		{"empty heredoc", "cat <<'EOF'\nEOF\nafter", "cat <<'EOF'\nafter"},
+		{"empty tab-indented heredoc", "cat <<-EOF\n\tEOF\nafter", "cat <<-EOF\nafter"},
+		{"empty CRLF heredoc", "cat <<'EOF'\r\nEOF\r\nafter", "cat <<'EOF'\r\nafter"},
+		{"empty then non-empty heredocs on one line", "cat <<A; cat <<B\nA\nbodyB\nB\nafter", "cat <<A; cat <<B\nafter"},
+		{"non-empty then empty heredocs on one line", "cat <<A; cat <<B\nbodyA\nA\nB\nafter", "cat <<A; cat <<B\nafter"},
+		{"two empty heredocs on one line", "cat <<A; cat <<B\nA\nB\nafter", "cat <<A; cat <<B\nafter"},
+		{"escaped empty heredoc delimiter", "cat <<\\EOF\nEOF\nafter", "cat <<\\EOF\nafter"},
+		{"heredoc before trailing parse error", ": <<'EOF'\n'\nEOF\nafter\n(", ": <<'EOF'\nafter\n("},
+		{"empty heredoc in command substitution", "message=\"$(cat <<'EOF'\nEOF\n)\"\nafter", "message=\"$(cat <<'EOF'\n)\"\nafter"},
 		{"two heredocs on one line", "cat <<A; cat <<B\nbodyA\nA\nbodyB\nB\nafter", "cat <<A; cat <<B\nafter"},
 		{"tab-indented terminator", "cat <<-EOF\n\tbody\n\tEOF\nafter", "cat <<-EOF\nafter"},
 		{"CRLF heredoc", "cat <<EOF\r\nbody\r\nEOF\r\nafter", "cat <<EOF\r\nafter"},
@@ -569,5 +577,21 @@ func TestNormalizeHashAfterQuotedSubstitutionStripsHeredocBody(t *testing.T) {
 	event := NormalizeHookEvent(HookEvent{ToolName: "Bash", ToolInput: map[string]any{"command": command}})
 	if event.Type == EventDestructiveProviderOperation {
 		t.Fatalf("heredoc body after quoted-substitution word should be ignored, got %s", event.Type)
+	}
+}
+
+func TestNormalizeHeredocBeforeSyntaxErrorKeepsFollowingRisk(t *testing.T) {
+	command := ": <<'EOF'\n'\nEOF\nrailway volume delete production\n("
+	event := NormalizeHookEvent(HookEvent{ToolName: "Bash", ToolInput: map[string]any{"command": command}})
+	if event.Type != EventDestructiveProviderOperation {
+		t.Fatalf("event type = %q, want %q", event.Type, EventDestructiveProviderOperation)
+	}
+}
+
+func TestNormalizeEmptyHeredocQuotedDelimiterKeepsFollowingRisk(t *testing.T) {
+	command := ": <<'a\"b'\na\"b\nrailway volume delete production"
+	event := NormalizeHookEvent(HookEvent{ToolName: "Bash", ToolInput: map[string]any{"command": command}})
+	if event.Type != EventDestructiveProviderOperation {
+		t.Fatalf("event type = %q, want %q", event.Type, EventDestructiveProviderOperation)
 	}
 }

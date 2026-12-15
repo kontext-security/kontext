@@ -500,31 +500,64 @@ func commandRiskText(command string) string {
 // stripHereDocs removes heredoc bodies and their terminator lines, keeping the
 // opening line and everything after the terminator. It asks the Bash parser for
 // the exact heredoc spans so arithmetic "<<", here-strings, quoted or
-// substituted text and comments are never mistaken for heredoc openers. If the
-// command does not parse as Bash, it fails closed and returns command unchanged
-// so malformed syntax cannot hide subsequent commands from the risk scan.
+// substituted text and comments are never mistaken for heredoc openers. Spans
+// are collected from every statement the parser completes, so a later syntax
+// error cannot discard heredocs that were already parsed safely; the unparsed
+// tail adds no span and therefore stays visible to the risk scan.
 func stripHereDocs(command string) string {
-	file, err := syntax.NewParser(syntax.Variant(syntax.LangBash)).Parse(strings.NewReader(command), "")
-	if err != nil {
-		return command
-	}
-	type span struct{ start, end int }
-	var spans []span
-	syntax.Walk(file, func(node syntax.Node) bool {
-		r, ok := node.(*syntax.Redirect)
-		if !ok || (r.Op != syntax.Hdoc && r.Op != syntax.DashHdoc) || r.Hdoc == nil {
-			return true
-		}
-		// The span covers the body and the terminator line, without its newline.
-		start, end := int(r.Hdoc.Pos().Offset()), int(r.Hdoc.End().Offset())
-		if start >= 0 && start < end && end <= len(command) {
-			if strings.HasPrefix(command[end:], "\n") {
-				end++
+	var redirects []*syntax.Redirect
+	_ = syntax.NewParser(syntax.Variant(syntax.LangBash)).Stmts(strings.NewReader(command), func(stmt *syntax.Stmt) bool {
+		syntax.Walk(stmt, func(node syntax.Node) bool {
+			if r, ok := node.(*syntax.Redirect); ok && (r.Op == syntax.Hdoc || r.Op == syntax.DashHdoc) && r.Word != nil {
+				redirects = append(redirects, r)
 			}
-			spans = append(spans, span{start, end})
-		}
+			return true
+		})
 		return true
 	})
+	// Bodies follow the opening line in the source order of their "<<" words.
+	sort.Slice(redirects, func(i, j int) bool { return redirects[i].Word.Pos().Offset() < redirects[j].Word.Pos().Offset() })
+
+	type span struct{ start, end int }
+	var spans []span
+	lineNext := make(map[int]int)
+	for _, r := range redirects {
+		wordEnd := int(r.Word.End().Offset())
+		lineBodyStart := -1
+		if wordEnd >= 0 && wordEnd <= len(command) {
+			if nl := strings.IndexByte(command[wordEnd:], '\n'); nl >= 0 {
+				lineBodyStart = wordEnd + nl + 1
+			}
+		}
+		var s span
+		if r.Hdoc != nil {
+			// The span covers the body and the terminator line.
+			s = span{int(r.Hdoc.Pos().Offset()), int(r.Hdoc.End().Offset())}
+			if s.start < 0 || s.start >= s.end || s.end > len(command) {
+				continue
+			}
+			if strings.HasPrefix(command[s.end:], "\n") {
+				s.end++
+			}
+			if lineBodyStart >= 0 {
+				cur := max(lineBodyStart, lineNext[lineBodyStart])
+				if s.start == cur {
+					lineNext[lineBodyStart] = s.end
+				}
+			}
+		} else {
+			if lineBodyStart < 0 {
+				continue
+			}
+			start := max(lineBodyStart, lineNext[lineBodyStart])
+			var ok bool
+			if s, ok = emptyHereDocSpan(command, r, start); !ok {
+				continue
+			}
+			lineNext[lineBodyStart] = s.end
+		}
+		spans = append(spans, s)
+	}
 	sort.Slice(spans, func(i, j int) bool { return spans[i].start < spans[j].start })
 	var b strings.Builder
 	pos := 0
@@ -537,6 +570,74 @@ func stripHereDocs(command string) string {
 	}
 	b.WriteString(command[pos:])
 	return b.String()
+}
+
+// emptyHereDocSpan locates the terminator line of a heredoc whose body is
+// empty. It reports false when the delimiter is not statically known or the
+// terminator line is absent, so the text stays visible.
+func emptyHereDocSpan(command string, r *syntax.Redirect, start int) (struct{ start, end int }, bool) {
+	none := struct{ start, end int }{}
+	if start < 0 || start >= len(command) {
+		return none, false
+	}
+	delim, ok := hereDocDelimiter(r.Word)
+	if !ok {
+		return none, false
+	}
+	end := len(command)
+	if i := strings.IndexByte(command[start:], '\n'); i >= 0 {
+		end = start + i + 1
+	}
+	line := strings.TrimSuffix(strings.TrimSuffix(command[start:end], "\n"), "\r")
+	if r.Op == syntax.DashHdoc {
+		line = strings.TrimLeft(line, "\t")
+	}
+	if line != delim {
+		return none, false
+	}
+	return struct{ start, end int }{start, end}, true
+}
+
+// hereDocDelimiter returns the delimiter text the shell compares terminator
+// lines against: quotes removed and backslash escapes resolved.
+func hereDocDelimiter(word *syntax.Word) (string, bool) {
+	if word == nil {
+		return "", false
+	}
+	var b strings.Builder
+	var add func(parts []syntax.WordPart, inDouble bool) bool
+	add = func(parts []syntax.WordPart, inDouble bool) bool {
+		for _, part := range parts {
+			switch p := part.(type) {
+			case *syntax.Lit:
+				for i := 0; i < len(p.Value); i++ {
+					if p.Value[i] == '\\' && i+1 < len(p.Value) {
+						next := p.Value[i+1]
+						if !inDouble || next == '$' || next == '`' || next == '"' || next == '\\' || next == '\n' {
+							i++
+						}
+					}
+					b.WriteByte(p.Value[i])
+				}
+			case *syntax.SglQuoted:
+				if p.Dollar {
+					return false
+				}
+				b.WriteString(p.Value)
+			case *syntax.DblQuoted:
+				if !add(p.Parts, true) {
+					return false
+				}
+			default:
+				return false
+			}
+		}
+		return true
+	}
+	if !add(word.Parts, false) {
+		return "", false
+	}
+	return b.String(), true
 }
 
 func stripQuotedText(value string) string {
