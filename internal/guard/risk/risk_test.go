@@ -486,7 +486,7 @@ func TestStripHereDocsIgnoresHereStrings(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			if got := stripHereDocs(tt.command); got != tt.want {
+			if got := stripHereDocs(tt.command, true); got != tt.want {
 				t.Fatalf("stripHereDocs(%q) = %q, want %q", tt.command, got, tt.want)
 			}
 		})
@@ -611,6 +611,62 @@ func TestNormalizeUnquotedHeredocBacktickKeepsRisk(t *testing.T) {
 
 func TestNormalizeQuotedHeredocCmdSubstStillIgnored(t *testing.T) {
 	assertHeredocDestructive(t, "cat <<'EOF' >/dev/null\n$(railway volume delete production)\nEOF", false)
+}
+
+func TestNormalizeHeredocSingleQuoteBackslashIsLiteral(t *testing.T) {
+	assertHeredocDestructive(t, "cat <<EOF\n$(: '\\')\nEOF\nrailway volume delete production", true)
+}
+
+func TestNormalizeHeredocParamDefaultIsData(t *testing.T) {
+	assertHeredocDestructive(t, "cat <<EOF\n${message:-delete production database}\nEOF", false)
+}
+
+func TestNormalizeHeredocParamDefaultKeepsExecutableSubstitution(t *testing.T) {
+	assertHeredocDestructive(t, "cat <<EOF\n${message:-$(railway volume delete production)}\nEOF", true)
+	assertHeredocDestructive(t, "cat <<EOF\n${message:-`railway volume delete production`}\nEOF", true)
+}
+
+func TestNormalizeUnquotedHeredocKeepsCredentialReference(t *testing.T) {
+	for _, command := range []string{
+		"cat <<EOF\n$AWS_SECRET_ACCESS_KEY\nEOF",
+		"cat <<EOF\n${AWS_SECRET_ACCESS_KEY}\nEOF",
+	} {
+		event := NormalizeHookEvent(HookEvent{ToolName: "Bash", ToolInput: map[string]any{"command": command}})
+		if !event.CredentialObserved {
+			t.Errorf("command %q: credential reference not observed", command)
+		}
+	}
+}
+
+func TestStripHereDocsWithoutParamExp(t *testing.T) {
+	tests := []struct{ name, command, want string }{
+		{"default text dropped", "cat <<EOF\n${m:-delete production}\nEOF\nafter", "cat <<EOF\nafter"},
+		{"nested substitution kept", "cat <<EOF\n${m:-$(cmd)}\nEOF\nafter", "cat <<EOF\n$(cmd)\nafter"},
+		{"arithmetic kept", "cat <<EOF\n$((1+2))\nEOF\nafter", "cat <<EOF\n$((1+2))\nafter"},
+		{"plain parameter dropped", "cat <<EOF\n$AWS_SECRET_ACCESS_KEY\nEOF\nafter", "cat <<EOF\nafter"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := stripHereDocs(tt.command, false); got != tt.want {
+				t.Fatalf("stripHereDocs(%q, false) = %q, want %q", tt.command, got, tt.want)
+			}
+		})
+	}
+}
+
+func TestStripQuotedTextBackslashInQuotes(t *testing.T) {
+	tests := []struct{ name, in, want string }{
+		{"single quote backslash literal", `a '\' b`, "a     b"},
+		{"ANSI-C escaped quote", `a $'x\'y' b`, "a $     b"},
+		{"double quote escaped quote", `a "x\"y" b`, "a      b"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := stripQuotedText(tt.in); got != tt.want {
+				t.Fatalf("stripQuotedText(%q) = %q, want %q", tt.in, got, tt.want)
+			}
+		})
+	}
 }
 
 func assertHeredocDestructive(t *testing.T, command string, want bool) {

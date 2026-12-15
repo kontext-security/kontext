@@ -14,7 +14,7 @@ import (
 
 // credentialReference is a classification signal, not a redactor: it matches
 // the shapes redaction removes, so it must only ever run on raw command text.
-var credentialReference = regexp.MustCompile(`(?i)(authorization\s*:|bearer\s+[a-z0-9._~+/=-]+|api[_-]?key\s*[=:]|secret\s*[=:]|token\s*[=:]|\$[A-Z0-9_]*(TOKEN|SECRET|API_KEY|ACCESS_KEY)[A-Z0-9_]*)`)
+var credentialReference = regexp.MustCompile(`(?i)(authorization\s*:|bearer\s+[a-z0-9._~+/=-]+|api[_-]?key\s*[=:]|secret\s*[=:]|token\s*[=:]|\$\{?[A-Z0-9_]*(TOKEN|SECRET|API_KEY|ACCESS_KEY)[A-Z0-9_]*)`)
 var destructiveWord = regexp.MustCompile(`(?i)\b(delete|destroy|drop|truncate|wipe)\b`)
 var resourceWord = regexp.MustCompile(`(?i)\b(database|volume|backup|bucket|project|repo|repository|branch|deployment|namespace|secret)\b`)
 
@@ -489,11 +489,11 @@ func observesCredential(command string, eventType EventType) bool {
 	if eventType == EventCredentialAccess {
 		return true
 	}
-	return credentialReference.MatchString(stripHereDocs(command))
+	return credentialReference.MatchString(stripHereDocs(command, true))
 }
 
 func commandRiskText(command string) string {
-	withoutDocs := stripHereDocs(command)
+	withoutDocs := stripHereDocs(command, false)
 	return stripQuotedText(withoutDocs)
 }
 
@@ -503,8 +503,12 @@ func commandRiskText(command string) string {
 // substituted text and comments are never mistaken for heredoc openers. Spans
 // are collected from every statement the parser completes, so a later syntax
 // error cannot discard heredocs that were already parsed safely; the unparsed
-// tail adds no span and therefore stays visible to the risk scan.
-func stripHereDocs(command string) string {
+// tail adds no span and therefore stays visible to the risk scan. Unquoted
+// heredoc bodies keep their expansions: every one when keepParamExp is set (so
+// credential references stay visible), otherwise only the executable ones
+// (command and arithmetic substitutions), because a parameter default such as
+// ${x:-text} is data, not a command.
+func stripHereDocs(command string, keepParamExp bool) string {
 	var redirects []*syntax.Redirect
 	_ = syntax.NewParser(syntax.Variant(syntax.LangBash)).Stmts(strings.NewReader(command), func(stmt *syntax.Stmt) bool {
 		syntax.Walk(stmt, func(node syntax.Node) bool {
@@ -569,10 +573,7 @@ func stripHereDocs(command string) string {
 				}
 				pos = to
 			}
-			for _, part := range r.Hdoc.Parts {
-				if _, lit := part.(*syntax.Lit); lit {
-					continue
-				}
+			for _, part := range hereDocKeptParts(r.Hdoc.Parts, keepParamExp) {
 				ps, pe := int(part.Pos().Offset()), int(part.End().Offset())
 				if ps < pos || ps >= pe || pe > s.end {
 					continue
@@ -609,6 +610,32 @@ func stripHereDocs(command string) string {
 	}
 	b.WriteString(command[pos:])
 	return b.String()
+}
+
+// hereDocKeptParts returns the outermost expansions of an unquoted heredoc body
+// that must stay visible. With keepParamExp every non-literal part is kept.
+// Otherwise it descends through parameter expansions and keeps only command and
+// arithmetic substitutions, so ${x:-$(cmd)} keeps $(cmd) but not literal text.
+func hereDocKeptParts(parts []syntax.WordPart, keepParamExp bool) []syntax.Node {
+	var kept []syntax.Node
+	for _, part := range parts {
+		if _, lit := part.(*syntax.Lit); lit {
+			continue
+		}
+		if keepParamExp {
+			kept = append(kept, part)
+			continue
+		}
+		syntax.Walk(part, func(node syntax.Node) bool {
+			switch node.(type) {
+			case *syntax.CmdSubst, *syntax.ArithmExp:
+				kept = append(kept, node)
+				return false
+			}
+			return true
+		})
+	}
+	return kept
 }
 
 // emptyHereDocSpan locates the terminator line of a heredoc whose body is
@@ -684,19 +711,26 @@ func stripQuotedText(value string) string {
 	inSingle := false
 	inDouble := false
 	escaped := false
+	// inANSI marks a $'...' string, where a backslash does escape the quote;
+	// in a plain '...' string a backslash is literal.
+	inANSI := false
+	prev := rune(0)
 	for _, r := range value {
+		cur := r
 		switch {
 		case escaped:
 			escaped = false
+			cur = 0
 			if !inSingle && !inDouble {
 				b.WriteRune(r)
 			}
-		case r == '\\':
+		case r == '\\' && (!inSingle || inANSI):
 			escaped = true
 			if !inSingle && !inDouble {
 				b.WriteRune(r)
 			}
 		case r == '\'' && !inDouble:
+			inANSI = !inSingle && prev == '$'
 			inSingle = !inSingle
 			b.WriteRune(' ')
 		case r == '"' && !inSingle:
@@ -711,6 +745,7 @@ func stripQuotedText(value string) string {
 		default:
 			b.WriteRune(r)
 		}
+		prev = cur
 	}
 	return b.String()
 }
