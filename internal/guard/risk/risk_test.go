@@ -478,6 +478,11 @@ func TestStripHereDocsIgnoresHereStrings(t *testing.T) {
 		{"tab-indented terminator", "cat <<-EOF\n\tbody\n\tEOF\nafter", "cat <<-EOF\nafter"},
 		{"CRLF heredoc", "cat <<EOF\r\nbody\r\nEOF\r\nafter", "cat <<EOF\r\nafter"},
 		{"unterminated heredoc stays visible", "cat <<EOF\nbody", "cat <<EOF\nbody"},
+		{"unquoted heredoc keeps command substitution", "cat <<EOF >/dev/null\n$(railway volume delete production)\nEOF\nafter", "cat <<EOF >/dev/null\n$(railway volume delete production)\nafter"},
+		{"unquoted heredoc keeps backtick substitution", "cat <<EOF\nlit\n`railway volume delete production`\nEOF\nafter", "cat <<EOF\n`railway volume delete production`\nafter"},
+		{"unquoted heredoc keeps two substitutions", "cat <<EOF\nx $(cmd1) y\nz $(cmd2)\nEOF\nafter", "cat <<EOF\n$(cmd1)\n$(cmd2)\nafter"},
+		{"quoted heredoc drops command substitution", "cat <<'EOF'\n$(railway volume delete production)\nEOF\nafter", "cat <<'EOF'\nafter"},
+		{"unquoted heredoc nested quoted heredoc", "cat <<EOF\n$(cat <<'INNER'\nsecret\nINNER\n)\nEOF\nafter", "cat <<EOF\n$(cat <<'INNER'\n)\nafter"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -593,5 +598,25 @@ func TestNormalizeEmptyHeredocQuotedDelimiterKeepsFollowingRisk(t *testing.T) {
 	event := NormalizeHookEvent(HookEvent{ToolName: "Bash", ToolInput: map[string]any{"command": command}})
 	if event.Type != EventDestructiveProviderOperation {
 		t.Fatalf("event type = %q, want %q", event.Type, EventDestructiveProviderOperation)
+	}
+}
+
+func TestNormalizeUnquotedHeredocCmdSubstKeepsRisk(t *testing.T) {
+	assertHeredocDestructive(t, "cat <<EOF >/dev/null\n$(railway volume delete production)\nEOF", true)
+}
+
+func TestNormalizeUnquotedHeredocBacktickKeepsRisk(t *testing.T) {
+	assertHeredocDestructive(t, "cat <<EOF\n`railway volume delete production`\nEOF", true)
+}
+
+func TestNormalizeQuotedHeredocCmdSubstStillIgnored(t *testing.T) {
+	assertHeredocDestructive(t, "cat <<'EOF' >/dev/null\n$(railway volume delete production)\nEOF", false)
+}
+
+func assertHeredocDestructive(t *testing.T, command string, want bool) {
+	t.Helper()
+	event := NormalizeHookEvent(HookEvent{ToolName: "Bash", ToolInput: map[string]any{"command": command}})
+	if got := event.Type == EventDestructiveProviderOperation; got != want {
+		t.Fatalf("command %q: destructive = %v (type %s), want %v", command, got, event.Type, want)
 	}
 }

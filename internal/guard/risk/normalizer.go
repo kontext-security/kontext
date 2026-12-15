@@ -545,6 +545,45 @@ func stripHereDocs(command string) string {
 					lineNext[lineBodyStart] = s.end
 				}
 			}
+			// An unquoted heredoc body is expanded by the shell, so command
+			// substitutions inside it run. Keep those parts visible and strip
+			// only the literal text around them and the terminator line.
+			pos := s.start
+			kept := false
+			// skipTo removes [pos, to) but keeps the first line break after a
+			// kept part so adjacent substitutions stay on separate lines.
+			skipTo := func(to int) {
+				from := pos
+				if kept {
+					if i := strings.IndexByte(command[pos:to], '\n'); i >= 0 {
+						to2 := pos + i
+						if to2 > from {
+							spans = append(spans, span{from, to2})
+						}
+						pos = to2 + 1
+						from = pos
+					}
+				}
+				if to > from {
+					spans = append(spans, span{from, to})
+				}
+				pos = to
+			}
+			for _, part := range r.Hdoc.Parts {
+				if _, lit := part.(*syntax.Lit); lit {
+					continue
+				}
+				ps, pe := int(part.Pos().Offset()), int(part.End().Offset())
+				if ps < pos || ps >= pe || pe > s.end {
+					continue
+				}
+				skipTo(ps)
+				pos, kept = pe, true
+			}
+			if kept {
+				skipTo(s.end)
+				continue
+			}
 		} else {
 			if lineBodyStart < 0 {
 				continue
