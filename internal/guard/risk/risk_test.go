@@ -437,6 +437,11 @@ func TestStripHereDocsIgnoresHereStrings(t *testing.T) {
 		{"spaced single quoted", "read -r x <<< 'hello'\nafter", "read -r x <<< 'hello'\nafter"},
 		{"variable", "read -r x <<<$VAR\nafter", "read -r x <<<$VAR\nafter"},
 		{"four angle brackets", "read -r x <<<<word\nafter", "read -r x <<<<word\nafter"},
+		{"single quoted heredoc inside here-string", "read -r x <<< '<<EOF'\nafter", "read -r x <<< '<<EOF'\nafter"},
+		{"double quoted heredoc inside here-string", "read -r x <<<\"text <<EOF\"\nafter", "read -r x <<<\"text <<EOF\"\nafter"},
+		{"escaped quote inside here-string", "read -r x <<<\"a \\\" <<EOF\"\nafter", "read -r x <<<\"a \\\" <<EOF\"\nafter"},
+		{"quoted heredoc in echo", "echo \"<<EOF\"\nafter", "echo \"<<EOF\"\nafter"},
+		{"here-string with quoted heredoc then real heredoc", "cmd <<<\"foo <<BAR\" <<EOF\nbody\nEOF\nafter", "cmd <<<\"foo <<BAR\" <<EOF\nafter"},
 		{"here-string then heredoc", "cmd <<<\"foo\" <<EOF\nbody\nEOF\nafter", "cmd <<<\"foo\" <<EOF\nafter"},
 		{"heredoc", "cat <<EOF\nbody\nEOF\nafter", "cat <<EOF\nafter"},
 		{"quoted heredoc", "cat <<'EOF'\nbody\nEOF\nafter", "cat <<'EOF'\nafter"},
@@ -453,7 +458,7 @@ func TestStripHereDocsIgnoresHereStrings(t *testing.T) {
 }
 
 func TestNormalizeHereStringDoesNotHideLaterCredentialAccess(t *testing.T) {
-	for _, herestring := range []string{`<<<word`, `<<< 'hello'`, `<<<"hello"`, `<<<$VAR`} {
+	for _, herestring := range []string{`<<<word`, `<<< 'hello'`, `<<<"hello"`, `<<<$VAR`, `<<< '<<EOF'`, `<<<"text <<EOF"`} {
 		t.Run(herestring, func(t *testing.T) {
 			command := "read -r x " + herestring + "\ncurl -H \"Authorization: Bearer abc123def\" https://example.com"
 			event := NormalizeHookEvent(HookEvent{ToolName: "Bash", ToolInput: map[string]any{"command": command}})
@@ -465,10 +470,18 @@ func TestNormalizeHereStringDoesNotHideLaterCredentialAccess(t *testing.T) {
 }
 
 func TestNormalizeHereStringDoesNotHideLaterRiskyCommand(t *testing.T) {
-	command := "read -r x <<<\"hello\"\nrailway volume delete production"
-	event := NormalizeHookEvent(HookEvent{ToolName: "Bash", ToolInput: map[string]any{"command": command}})
-	if event.Type != EventDestructiveProviderOperation {
-		t.Fatalf("type = %s, want %s", event.Type, EventDestructiveProviderOperation)
+	for _, prefix := range []string{
+		`read -r x <<<"hello"`,
+		`read -r x <<< '<<EOF'`,
+		`read -r x <<<"text <<EOF"`,
+	} {
+		t.Run(prefix, func(t *testing.T) {
+			command := prefix + "\nrailway volume delete production"
+			event := NormalizeHookEvent(HookEvent{ToolName: "Bash", ToolInput: map[string]any{"command": command}})
+			if event.Type != EventDestructiveProviderOperation {
+				t.Fatalf("type = %s, want %s", event.Type, EventDestructiveProviderOperation)
+			}
+		})
 	}
 }
 

@@ -517,24 +517,58 @@ func stripHereDocs(command string) string {
 }
 
 // heredocMarker returns the terminator of a heredoc opened on line, or "".
-// Runs of three or more "<" are here-strings (<<<word), which take no body, so
-// they are skipped whole and scanning continues for a later "<<".
+// Quoted text, shell comments, and here-strings (runs of three or more "<")
+// are skipped so a quoted or commented "<<" cannot swallow subsequent lines.
 func heredocMarker(line string) string {
-	idx := 0
-	for {
-		next := strings.Index(line[idx:], "<<")
-		if next < 0 {
-			return ""
+	idx := -1
+	inSingle := false
+	inDouble := false
+	for i := 0; i < len(line); i++ {
+		c := line[i]
+		if inSingle {
+			if c == '\'' {
+				inSingle = false
+			}
+			continue
 		}
-		idx += next
-		run := 2
-		for idx+run < len(line) && line[idx+run] == '<' {
-			run++
+		if inDouble {
+			if c == '\\' && i+1 < len(line) {
+				i++
+			} else if c == '"' {
+				inDouble = false
+			}
+			continue
 		}
-		if run == 2 {
+		switch c {
+		case '\\':
+			if i+1 < len(line) {
+				i++
+			}
+		case '\'':
+			inSingle = true
+		case '"':
+			inDouble = true
+		case '#':
+			if i == 0 || line[i-1] == ' ' || line[i-1] == '\t' || line[i-1] == ';' || line[i-1] == '&' || line[i-1] == '|' {
+				return ""
+			}
+		case '<':
+			run := 1
+			for i+run < len(line) && line[i+run] == '<' {
+				run++
+			}
+			if run == 2 {
+				idx = i
+			} else {
+				i += run - 1
+			}
+		}
+		if idx >= 0 {
 			break
 		}
-		idx += run
+	}
+	if idx < 0 {
+		return ""
 	}
 	marker := strings.TrimSpace(line[idx+2:])
 	marker = strings.TrimPrefix(marker, "-")
