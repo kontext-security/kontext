@@ -5,6 +5,7 @@ import (
 	"mvdan.cc/sh/v3/syntax"
 	"path/filepath"
 	"regexp"
+	"sort"
 	"strings"
 	"unicode/utf8"
 
@@ -496,211 +497,46 @@ func commandRiskText(command string) string {
 	return stripQuotedText(withoutDocs)
 }
 
+// stripHereDocs removes heredoc bodies and their terminator lines, keeping the
+// opening line and everything after the terminator. It asks the Bash parser for
+// the exact heredoc spans so arithmetic "<<", here-strings, quoted or
+// substituted text and comments are never mistaken for heredoc openers. If the
+// command does not parse as Bash, it fails closed and returns command unchanged
+// so malformed syntax cannot hide subsequent commands from the risk scan.
 func stripHereDocs(command string) string {
-	lines := strings.Split(command, "\n")
-	out := make([]string, 0, len(lines))
-	var sc heredocScanner
-	sc.reset()
-	for i := 0; i < len(lines); i++ {
-		line := lines[i]
-		out = append(out, line)
-		marker := sc.scanLine(line)
-		if marker == "" {
-			continue
-		}
-		for i+1 < len(lines) {
-			i++
-			if strings.TrimSpace(lines[i]) == marker {
-				break
-			}
-		}
+	file, err := syntax.NewParser(syntax.Variant(syntax.LangBash)).Parse(strings.NewReader(command), "")
+	if err != nil {
+		return command
 	}
-	return strings.Join(out, "\n")
-}
-
-type scanCtx uint8
-
-const (
-	ctxNormal   scanCtx = iota
-	ctxSingle           // '...'
-	ctxAnsi             // $'...' (backslash escapes, including \')
-	ctxDouble           // "..."
-	ctxCmdSubst         // $(...)
-	ctxParen            // ( ... ) nested inside $(...)
-	ctxBacktick         // `...`
-)
-
-// heredocScanner tracks shell lexical context across physical lines, so a
-// quote, $'...', $(...) or backtick substitution that spans lines keeps its
-// meaning on the next line.
-type heredocScanner struct {
-	stack  []scanCtx
-	inWord bool
-}
-
-func (s *heredocScanner) reset() {
-	s.stack = []scanCtx{ctxNormal}
-	s.inWord = false
-}
-
-func (s *heredocScanner) push(c scanCtx) { s.stack = append(s.stack, c) }
-func (s *heredocScanner) pop()           { s.stack = s.stack[:len(s.stack)-1] }
-
-// scanLine advances the scanner over one physical line and returns the
-// terminator of a heredoc opened on it, or "". Quoted text, shell comments at
-// word boundaries, and here-strings (runs of three or more "<") are skipped so
-// a quoted or commented "<<" cannot swallow subsequent lines. Command
-// substitutions ($(...) and backticks) are command context even inside
-// double quotes.
-func (s *heredocScanner) scanLine(line string) string {
-	idx := -1
-	continued := false
-
-	for i := 0; i < len(line); i++ {
-		c := line[i]
-		top := s.stack[len(s.stack)-1]
-		switch top {
-		case ctxSingle:
-			if c == '\'' {
-				s.pop()
-			}
-		case ctxAnsi:
-			if c == '\\' {
-				i++
-			} else if c == '\'' {
-				s.pop()
-			}
-		case ctxDouble:
-			switch {
-			case c == '\\':
-				i++
-			case c == '"':
-				s.pop()
-			case c == '`':
-				s.push(ctxBacktick)
-				s.inWord = false
-			case c == '$' && i+1 < len(line) && line[i+1] == '(':
-				s.push(ctxCmdSubst)
-				s.inWord = false
-				i++
-			}
-		default:
-			switch c {
-			case '\\':
-				if i+1 < len(line) {
-					i++
-				} else {
-					continued = true
-				}
-				s.inWord = true
-			case '\'':
-				s.push(ctxSingle)
-				s.inWord = true
-			case '"':
-				s.push(ctxDouble)
-				s.inWord = true
-			case '`':
-				if top == ctxBacktick {
-					s.pop()
-					s.inWord = false
-				} else {
-					s.push(ctxBacktick)
-					s.inWord = false
-				}
-			case '$':
-				switch {
-				case i+1 < len(line) && line[i+1] == '(':
-					s.push(ctxCmdSubst)
-					s.inWord = false
-					i++
-				case i+1 < len(line) && line[i+1] == '\'':
-					s.push(ctxAnsi)
-					s.inWord = true
-					i++
-				default:
-					s.inWord = true
-				}
-			case '(':
-				if top == ctxCmdSubst || top == ctxParen {
-					s.push(ctxParen)
-				}
-				s.inWord = false
-			case ')':
-				if top == ctxCmdSubst || top == ctxParen {
-					s.pop()
-					s.inWord = top == ctxCmdSubst && s.stack[len(s.stack)-1] != ctxDouble
-				} else {
-					s.inWord = false
-				}
-			case ' ', '\t', ';', '&', '|':
-				s.inWord = false
-			case '#':
-				if !s.inWord {
-					// Comment: ignore the rest of this physical line.
-					return s.finishLine(idx, line, continued)
-				}
-			case '<':
-				run := 1
-				for i+run < len(line) && line[i+run] == '<' {
-					run++
-				}
-				if run == 2 && idx < 0 {
-					idx = i
-				} else {
-					s.inWord = false
-				}
-				i += run - 1
-			default:
-				s.inWord = true
-			}
+	type span struct{ start, end int }
+	var spans []span
+	syntax.Walk(file, func(node syntax.Node) bool {
+		r, ok := node.(*syntax.Redirect)
+		if !ok || (r.Op != syntax.Hdoc && r.Op != syntax.DashHdoc) || r.Hdoc == nil {
+			return true
 		}
-	}
-	return s.finishLine(idx, line, continued)
-}
-
-// finishLine applies the end-of-line newline (a command separator unless the
-// line ends in a backslash continuation or inside a quote) and extracts the
-// heredoc terminator, if one was found.
-func (s *heredocScanner) finishLine(idx int, line string, continued bool) string {
-	switch s.stack[len(s.stack)-1] {
-	case ctxSingle, ctxAnsi, ctxDouble:
-	default:
-		if !continued {
-			s.inWord = false
+		// The span covers the body and the terminator line, without its newline.
+		start, end := int(r.Hdoc.Pos().Offset()), int(r.Hdoc.End().Offset())
+		if start >= 0 && start < end && end <= len(command) {
+			if strings.HasPrefix(command[end:], "\n") {
+				end++
+			}
+			spans = append(spans, span{start, end})
 		}
-	}
-	if idx < 0 {
-		return ""
-	}
-	return heredocWord(line[idx+2:])
-}
-
-// heredocWord extracts the delimiter word that follows "<<" (and an optional
-// "-"), with quotes removed. It returns "" when no usable word is present.
-func heredocWord(rest string) string {
-	rest = strings.TrimLeft(strings.TrimPrefix(rest, "-"), " \t")
+		return true
+	})
+	sort.Slice(spans, func(i, j int) bool { return spans[i].start < spans[j].start })
 	var b strings.Builder
-	for i := 0; i < len(rest); i++ {
-		switch c := rest[i]; c {
-		case '\\':
-			if i+1 < len(rest) {
-				i++
-				b.WriteByte(rest[i])
-			}
-		case '\'', '"':
-			end := strings.IndexByte(rest[i+1:], c)
-			if end < 0 {
-				return ""
-			}
-			b.WriteString(rest[i+1 : i+1+end])
-			i += end + 1
-		case ' ', '\t', ';', '&', '|', '(', ')', '<', '>', '`':
-			return strings.TrimSpace(b.String())
-		default:
-			b.WriteByte(c)
+	pos := 0
+	for _, s := range spans {
+		if s.start < pos {
+			continue // nested inside an earlier heredoc
 		}
+		b.WriteString(command[pos:s.start])
+		pos = s.end
 	}
-	return strings.TrimSpace(b.String())
+	b.WriteString(command[pos:])
+	return b.String()
 }
 
 func stripQuotedText(value string) string {
