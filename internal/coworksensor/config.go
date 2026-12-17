@@ -136,6 +136,16 @@ func LoadHostRef(path string) (string, error) {
 	return ref, nil
 }
 
+// Host attribution is optional. Invalid hints must not prevent telemetry collection.
+func loadOptionalHostRef(path string, log io.Writer) string {
+	ref, err := LoadHostRef(path)
+	if err != nil {
+		fmt.Fprintf(log, "cowork-sensor: warning: ignoring optional host-ref (%v)\n", err)
+		return ""
+	}
+	return ref
+}
+
 // LoadCredentials reads persisted VM credentials from StateDir.
 // Returns (Credentials{}, false, nil) if the VM has not enrolled yet.
 func LoadCredentials(stateDir string, allowHTTPLoopback bool) (Credentials, bool, error) {

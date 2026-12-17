@@ -4,6 +4,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"testing"
 )
 
@@ -89,6 +90,31 @@ func TestLoadHostRefCharset(t *testing.T) {
 		if _, err := LoadHostRef(badPath); err == nil {
 			t.Fatalf("expected error for invalid host_ref %q", bad)
 		}
+	}
+}
+
+func TestLoadOptionalHostRef(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "host-ref")
+	var log strings.Builder
+	if got := loadOptionalHostRef(path, &log); got != "" || log.Len() != 0 {
+		t.Fatalf("missing host-ref: got %q, log %q", got, log.String())
+	}
+	if err := os.WriteFile(path, []byte("host=mac-01\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if got := loadOptionalHostRef(path, &log); got != "host=mac-01" || log.Len() != 0 {
+		t.Fatalf("valid host-ref: got %q, log %q", got, log.String())
+	}
+
+	const invalid = "user@example.com"
+	if err := os.WriteFile(path, []byte(invalid), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if got := loadOptionalHostRef(path, &log); got != "" {
+		t.Fatalf("invalid host-ref returned %q", got)
+	}
+	if !strings.Contains(log.String(), "warning: ignoring optional host-ref") || strings.Contains(log.String(), invalid) {
+		t.Fatalf("expected warning without host-ref contents, got %q", log.String())
 	}
 }
 

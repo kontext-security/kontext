@@ -7,8 +7,11 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
+	"math/rand/v2"
 	"net/http"
 	"runtime"
+	"strconv"
 	"sync"
 	"time"
 
@@ -33,7 +36,10 @@ const (
 	maxResponseReadBytes = 8 * 1024
 )
 
-var errEnrolmentUnavailable = errors.New("enrolment temporarily unavailable")
+var (
+	errEnrolmentUnavailable     = errors.New("enrolment temporarily unavailable")
+	errProactiveRenewalRejected = errors.New("proactive renewal rejected")
+)
 
 // Queue is a bounded thread-safe FIFO buffer for scrubbed VM events.
 // Under flood it drops incoming events and tracks exact cumulative drop counts.
@@ -220,6 +226,7 @@ type ShipperOptions struct {
 	Status            *StatusWriter
 	Log               io.Writer
 	Now               func() time.Time
+	Jitter            func(limit time.Duration) time.Duration // Additional delay in [0, limit].
 }
 
 // Shipper handles one-time VM enrolment and reliable, idempotent batch uploads.
@@ -295,6 +302,9 @@ func NewShipper(opts ShipperOptions) (*Shipper, error) {
 	if opts.Now == nil {
 		opts.Now = time.Now
 	}
+	if opts.Jitter == nil {
+		opts.Jitter = func(limit time.Duration) time.Duration { return rand.N(limit + 1) }
+	}
 
 	client := opts.HTTPClient
 	if client == nil {
@@ -359,8 +369,10 @@ func (s *Shipper) Step(ctx context.Context) error {
 	if s.needsEnrolment(now) {
 		if err := s.enrol(ctx); err != nil {
 			now = s.opts.Now()
-			if errors.Is(err, errEnrolmentUnavailable) && s.usableCredential(now) {
-				s.nextRenewalAt = now.Add(s.opts.MaxBackoff)
+			if (errors.Is(err, errEnrolmentUnavailable) || errors.Is(err, errProactiveRenewalRejected)) && s.usableCredential(now) {
+				// MaxBackoff already covers any capped Retry-After. Spread
+				// renewal attempts without delaying uploads.
+				s.nextRenewalAt = now.Add(s.jittered(s.opts.MaxBackoff))
 				if uploadErr := s.flushAll(ctx, 10); uploadErr != nil {
 					return uploadErr
 				}
@@ -465,13 +477,17 @@ func (s *Shipper) enrol(ctx context.Context) error {
 	rawResp, _ := io.ReadAll(io.LimitReader(resp.Body, maxResponseReadBytes))
 
 	if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {
-		// Fail closed with max backoff on rejected enrolment token.
+		// Rejection of a proactive renewal does not invalidate the current secret.
+		if s.usableCredential(s.opts.Now()) {
+			return fmt.Errorf("%w (HTTP %d)", errProactiveRenewalRejected, resp.StatusCode)
+		}
+		// Initial enrolment and mandatory renewal must fail closed.
 		s.renewRequired = true
 		s.backoff = s.opts.MaxBackoff
 		return fmt.Errorf("enrolment rejected (HTTP %d)", resp.StatusCode)
 	}
 	if resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode >= 500 {
-		return fmt.Errorf("%w (HTTP %d)", errEnrolmentUnavailable, resp.StatusCode)
+		return s.withRetryAfter(resp, fmt.Errorf("%w (HTTP %d)", errEnrolmentUnavailable, resp.StatusCode))
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return fmt.Errorf("enrolment failed (HTTP %d)", resp.StatusCode)
@@ -610,27 +626,58 @@ func (s *Shipper) postBatch(ctx context.Context, events []Event) error {
 	default:
 		// Transient 429 / 5xx / redirect: keep batch for idempotent retry.
 		s.opts.Queue.RequeueFront(events)
-		err := fmt.Errorf("batch upload temporary error (HTTP %d)", resp.StatusCode)
+		err := s.withRetryAfter(resp, fmt.Errorf("batch upload temporary error (HTTP %d)", resp.StatusCode))
 		s.scheduleBackoff(now, err)
 		return err
 	}
 }
 
-func (s *Shipper) scheduleBackoff(now time.Time, err error) {
-	if s.backoff <= 0 {
-		s.backoff = s.opts.MinBackoff
-	} else {
-		s.backoff *= 2
-		if s.backoff > s.opts.MaxBackoff {
-			s.backoff = s.opts.MaxBackoff
-		}
+type retryAfterError struct {
+	error
+	delay time.Duration
+}
+
+func (e *retryAfterError) Unwrap() error { return e.error }
+
+func (s *Shipper) withRetryAfter(resp *http.Response, err error) error {
+	if resp.StatusCode != http.StatusTooManyRequests && resp.StatusCode != http.StatusServiceUnavailable {
+		return err
 	}
-	s.nextRetryAt = now.Add(s.backoff)
+	seconds, parseErr := strconv.ParseUint(resp.Header.Get("Retry-After"), 10, 64)
+	if parseErr != nil && !errors.Is(parseErr, strconv.ErrRange) {
+		return err
+	}
+	// Cap before converting to nanoseconds, even for an overflowing integer.
+	delay := s.opts.MaxBackoff
+	if seconds <= uint64(delay/time.Second) {
+		delay = time.Duration(seconds) * time.Second
+	}
+	return &retryAfterError{err, delay}
+}
+
+func (s *Shipper) jittered(base time.Duration) time.Duration {
+	limit := min(base/4, math.MaxInt64-base)
+	return base + min(limit, max(0, s.opts.Jitter(limit)))
+}
+
+func (s *Shipper) scheduleBackoff(now time.Time, err error) {
+	// Keep the exponential sequence independent of jitter and server hints.
+	if s.backoff <= 0 {
+		s.backoff = min(s.opts.MinBackoff, s.opts.MaxBackoff)
+	} else {
+		s.backoff += min(s.backoff, s.opts.MaxBackoff-s.backoff)
+	}
+	delay := s.backoff
+	if retry, ok := errors.AsType[*retryAfterError](err); ok {
+		delay = max(delay, retry.delay)
+	}
+	delay = s.jittered(delay)
+	s.nextRetryAt = now.Add(delay)
 	s.opts.Status.Update(func(st *StatusSnapshot) {
 		st.State = "degraded"
 		st.LastError = err.Error()
 	})
-	fmt.Fprintf(s.opts.Log, "cowork-sensor: %v; retrying in %s\n", err, s.backoff)
+	fmt.Fprintf(s.opts.Log, "cowork-sensor: %v; retrying in %s\n", err, delay)
 }
 
 func (s *Shipper) resetBackoff() {

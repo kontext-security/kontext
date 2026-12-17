@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"sync"
@@ -339,6 +340,7 @@ func TestShipperCredentialLifecycle(t *testing.T) {
 						return
 					}
 					if scenario == "renewal unavailable" {
+						writer.Header().Set("Retry-After", "120")
 						writer.WriteHeader(http.StatusServiceUnavailable)
 						return
 					}
@@ -369,7 +371,7 @@ func TestShipperCredentialLifecycle(t *testing.T) {
 			enroll := EnrollConfig{CloudURL: server.URL, EnrolmentToken: "kxe_synthetic_current", AllowHTTPLoopback: true}
 			old := Credentials{InstallationID: installID, ClientSecret: "kxi_synthetic_old", CloudURL: server.URL, EnrolmentTokenSHA256: enroll.TokenSHA256(), ExpiresAt: start.Add(6 * time.Hour).Format(time.RFC3339)}
 			switch scenario {
-			case "token rotated":
+			case "token rotated", "renewal denied":
 				previous := enroll
 				previous.EnrolmentToken = "kxe_synthetic_previous"
 				old.EnrolmentTokenSHA256 = previous.TokenSHA256()
@@ -420,6 +422,224 @@ func TestShipperCredentialLifecycle(t *testing.T) {
 				t.Fatalf("credential change or upload failed: %v", stepErr)
 			}
 		})
+	}
+}
+
+func TestShipperRejectedRenewal(t *testing.T) {
+	for _, code := range []int{http.StatusUnauthorized, http.StatusForbidden} {
+		t.Run(http.StatusText(code), func(t *testing.T) {
+			var renewals, uploads atomic.Int32
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Header.Get("Authorization") != "Bearer kxi_current" {
+					t.Error("expected current installation credential")
+				}
+				switch r.URL.Path {
+				case EnrolEndpoint:
+					renewals.Add(1)
+					w.WriteHeader(code)
+				case BatchEndpoint:
+					uploads.Add(1)
+					w.WriteHeader(http.StatusAccepted)
+				default:
+					t.Error("unexpected endpoint")
+				}
+			}))
+			defer server.Close()
+
+			now := time.Date(2026, 12, 12, 12, 0, 0, 0, time.UTC)
+			expiry := now.Add(renewalWindow)
+			s, err := NewShipper(ShipperOptions{
+				Enroll:   EnrollConfig{CloudURL: server.URL, AllowHTTPLoopback: true, EnrolmentToken: "kxe_test"},
+				StateDir: t.TempDir(), HTTPClient: server.Client(),
+				Now:    func() time.Time { return now },
+				Jitter: func(limit time.Duration) time.Duration { return limit },
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			id, err := LoadOrCreateInstallationID(s.opts.StateDir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			s.creds = &Credentials{InstallationID: id, CloudURL: server.URL, ClientSecret: "kxi_current", ExpiresAt: expiry.Format(time.RFC3339)}
+			q := s.opts.Queue
+			q.Enqueue(Event{Kind: EventKindExec, Comm: "id"})
+			if err := s.Step(t.Context()); !errors.Is(err, errProactiveRenewalRejected) {
+				t.Fatalf("expected proactive renewal error, got %v", err)
+			}
+			if !s.usableCredential(now) || q.Len() != 0 || uploads.Load() != 1 || renewals.Load() != 1 {
+				t.Fatal("proactive rejection interrupted a valid upload")
+			}
+			if got := s.nextRenewalAt.Sub(now); got != 75*time.Second {
+				t.Fatalf("renewal retry in %v, want 60s plus 25%% jitter", got)
+			}
+
+			now = s.nextRenewalAt.Add(-time.Nanosecond)
+			q.Enqueue(Event{Kind: EventKindExec, Comm: "date"})
+			if err := s.Step(t.Context()); err != nil || renewals.Load() != 1 || uploads.Load() != 2 || q.Len() != 0 {
+				t.Fatalf("expected only an upload during renewal backoff, got %v", err)
+			}
+			now = s.nextRenewalAt
+			if err := s.Step(t.Context()); !errors.Is(err, errProactiveRenewalRejected) || renewals.Load() != 2 {
+				t.Fatalf("expected renewal retry at deadline, got %v", err)
+			}
+
+			now = expiry
+			q.Enqueue(Event{Kind: EventKindExec, Comm: "ls"})
+			if err := s.Step(t.Context()); err == nil || errors.Is(err, errProactiveRenewalRejected) {
+				t.Fatalf("expected mandatory renewal rejection, got %v", err)
+			}
+			if !s.renewRequired || s.backoff != s.opts.MaxBackoff || !s.nextRetryAt.Equal(now.Add(s.opts.MaxBackoff+s.opts.MaxBackoff/4)) ||
+				renewals.Load() != 3 || uploads.Load() != 2 || q.Len() != 1 {
+				t.Fatal("expired credential must fail closed with maximum backoff")
+			}
+		})
+	}
+}
+
+func TestShipperRevokedSecretDuringRenewalWindowNeverReenrols(t *testing.T) {
+	var enrolMethods []string
+	var batchCalls atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case EnrolEndpoint:
+			var req enrolRequest
+			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+				t.Errorf("decode enrol request: %v", err)
+			}
+			enrolMethods = append(enrolMethods, req.Method)
+			w.WriteHeader(http.StatusUnauthorized)
+		case BatchEndpoint:
+			batchCalls.Add(1)
+			w.WriteHeader(http.StatusUnauthorized)
+		default:
+			t.Errorf("unexpected path %s", r.URL.Path)
+		}
+	}))
+	defer server.Close()
+
+	now := time.Date(2026, 12, 12, 12, 0, 0, 0, time.UTC)
+	s, err := NewShipper(ShipperOptions{
+		Enroll:   EnrollConfig{CloudURL: server.URL, AllowHTTPLoopback: true, EnrolmentToken: "kxe_test"},
+		StateDir: t.TempDir(), HTTPClient: server.Client(),
+		Now:    func() time.Time { return now },
+		Jitter: func(time.Duration) time.Duration { return 0 },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	id, err := LoadOrCreateInstallationID(s.opts.StateDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.creds = &Credentials{
+		InstallationID: id,
+		CloudURL:       server.URL,
+		ClientSecret:   "kxi_revoked",
+		ExpiresAt:      now.Add(renewalWindow).Format(time.RFC3339),
+	}
+	s.opts.Queue.Enqueue(Event{Kind: EventKindExec, Comm: "id"})
+
+	if err := s.Step(t.Context()); err == nil {
+		t.Fatal("expected revoked batch rejection")
+	}
+	if len(enrolMethods) != 1 || enrolMethods[0] != "renew" || batchCalls.Load() != 1 || s.opts.Queue.Len() != 1 {
+		t.Fatalf("unexpected state methods=%v batchCalls=%d queue=%d", enrolMethods, batchCalls.Load(), s.opts.Queue.Len())
+	}
+	now = now.Add(s.opts.MaxBackoff)
+	if err := s.Step(t.Context()); err == nil {
+		t.Fatal("expected continued failure for revoked secret")
+	}
+	for _, method := range enrolMethods {
+		if method != "renew" {
+			t.Fatalf("revoked secret must never fall back to %q", method)
+		}
+	}
+	if s.opts.Queue.Len() != 1 {
+		t.Fatalf("event must remain queued, got %d", s.opts.Queue.Len())
+	}
+}
+
+func TestShipperRetryAfter(t *testing.T) {
+	for _, endpoint := range []string{EnrolEndpoint, BatchEndpoint} {
+		for _, tc := range []struct {
+			code   int
+			header string
+			want   time.Duration
+		}{
+			{429, "7", 7 * time.Second},
+			{503, "9", 9 * time.Second},
+			{429, "0", 2 * time.Second},
+			{503, "120", 10 * time.Second},
+			{429, "999999999999999999999999", 10 * time.Second},
+			{503, "-1", 2 * time.Second},
+			{429, "1.5", 2 * time.Second},
+			{500, "9", 2 * time.Second},
+		} {
+			t.Run(endpoint+"/"+http.StatusText(tc.code)+"/"+tc.header, func(t *testing.T) {
+				var calls atomic.Int32
+				server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					if r.URL.Path != endpoint {
+						t.Errorf("unexpected request to %s", r.URL.Path)
+					}
+					calls.Add(1)
+					w.Header().Set("Retry-After", tc.header)
+					w.WriteHeader(tc.code)
+				}))
+				defer server.Close()
+				now := time.Date(2026, 12, 12, 12, 0, 0, 0, time.UTC)
+				s, err := NewShipper(ShipperOptions{
+					Enroll:   EnrollConfig{CloudURL: server.URL, AllowHTTPLoopback: true, EnrolmentToken: "kxe_test"},
+					StateDir: t.TempDir(), HTTPClient: server.Client(),
+					Now:        func() time.Time { return now },
+					MaxBackoff: 10 * time.Second,
+					Jitter:     func(time.Duration) time.Duration { return 0 },
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+				if endpoint == BatchEndpoint {
+					s.creds = &Credentials{CloudURL: server.URL, ClientSecret: "kxi_current", ExpiresAt: now.Add(24 * time.Hour).Format(time.RFC3339)}
+				}
+				s.opts.Queue.Enqueue(Event{Kind: EventKindExec, Comm: "id"})
+				if err := s.Step(t.Context()); err == nil || s.opts.Queue.Len() != 1 {
+					t.Fatal("expected transient error and retained event")
+				}
+				if delay := s.nextRetryAt.Sub(now); delay != tc.want {
+					t.Fatalf("retry in %v, want %v", delay, tc.want)
+				}
+				now = s.nextRetryAt.Add(-time.Nanosecond)
+				if err := s.Step(t.Context()); err != nil || calls.Load() != 1 {
+					t.Fatal("retried before deadline")
+				}
+				now = s.nextRetryAt
+				if err := s.Step(t.Context()); err == nil || calls.Load() != 2 {
+					t.Fatal("missing retry at deadline")
+				}
+				if delay := s.nextRetryAt.Sub(now); delay != max(4*time.Second, tc.want) {
+					t.Fatalf("unexpected second retry delay %v", delay)
+				}
+			})
+		}
+	}
+}
+
+func TestShipperBackoffJitter(t *testing.T) {
+	s, err := NewShipper(ShipperOptions{
+		Enroll:   EnrollConfig{CloudURL: "https://example.com", EnrolmentToken: "kxe_test"},
+		StateDir: t.TempDir(), MaxBackoff: 9 * time.Second,
+		Jitter: func(limit time.Duration) time.Duration { return limit },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now()
+	for _, want := range []time.Duration{2500 * time.Millisecond, 5 * time.Second, 10 * time.Second, 11250 * time.Millisecond} {
+		s.scheduleBackoff(now, errEnrolmentUnavailable)
+		if got := s.nextRetryAt.Sub(now); got != want {
+			t.Fatalf("retry delay = %v, want %v", got, want)
+		}
+		now = s.nextRetryAt
 	}
 }
 

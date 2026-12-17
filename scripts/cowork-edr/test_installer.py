@@ -165,6 +165,42 @@ class InstallerTest(unittest.TestCase):
             self.assertFalse(path.exists())
         self.assertEqual(self.install().returncode, 0)
 
+    def test_removal_accepts_json_whitespace(self):
+        for config in (b'{"action":"uninstall"}', b'{"action":"uninstall"}\n',
+                       b'{\r\n\t"action" : "uninstall"\r\n}\r\n',
+                       b'{"action":"uninstall"}'.ljust(256)):
+            with self.subTest(config=config):
+                self.state.mkdir(exist_ok=True)
+                self.config.write_bytes(config)
+                result = self.install()
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertIn("sensor removed", result.stdout)
+                self.assertFalse(self.state.exists())
+
+    def test_oversized_removal_is_not_executed(self):
+        self.config.write_bytes(b'{"action":"uninstall"}'.ljust(257))
+        result = self.install("pid=4321\nstate=ready\nlocal_ready=true")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue(self.state.is_dir())
+        self.assertIn("sensor installed", result.stdout)
+
+    def test_malformed_removal_strings_are_not_executed(self):
+        for config in (b'{"act ion":"uninstall"}', b'{"action":"uninstall "}', b'{"action":"unin\x00stall"}'):
+            with self.subTest(config=config):
+                self.state.mkdir(exist_ok=True)
+                self.config.write_bytes(config)
+                result = self.install("pid=4321\nstate=ready\nlocal_ready=true")
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertTrue(self.state.is_dir())
+                self.assertIn("sensor installed", result.stdout)
+
+    def test_enrolment_config_is_staged_unchanged(self):
+        config = b'{ "cloud_url": "https://example.com", "enrolment_token": "kxe_test" }\r\n'
+        self.config.write_bytes(config)
+        result = self.install("pid=4321\nstate=ready\nlocal_ready=true")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual((self.root / "etc/kontext-cowork/enroll.json").read_bytes(), config)
+
     def test_symlink_cannot_request_removal(self):
         source = self.root / "request"
         source.write_text('{"action":"uninstall"}')

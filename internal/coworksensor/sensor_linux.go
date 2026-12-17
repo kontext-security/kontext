@@ -47,11 +47,7 @@ func Run(ctx context.Context, opts RunOptions) error {
 		status.Update(func(st *StatusSnapshot) { st.State = "config_error"; st.LastError = err.Error() })
 		return err
 	}
-	hostRef, err := LoadHostRef(opts.HostRefPath)
-	if err != nil {
-		status.Update(func(st *StatusSnapshot) { st.State = "config_error"; st.LastError = err.Error() })
-		return err
-	}
+	hostRef := loadOptionalHostRef(opts.HostRefPath, log)
 	status.Update(func(st *StatusSnapshot) { st.HostRef = hostRef })
 
 	probe, err := bpf.Open(uint32(os.Getpid()))
