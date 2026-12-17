@@ -20,23 +20,28 @@ skip() {
     [ "$(stat -f '%u:%Lp' "$EDR_DIR")" = 0:755 ] || skip "unsafe staging directory, leaving host references untouched"
 
 read_id() {
-    [ ! -L "${ID_FILE%/*}" ] && [ ! -L "$ID_FILE" ] && [ -f "$ID_FILE" ] || return 1
-    # Open without following links or blocking on a swapped-in FIFO. Validate
-    # the opened file and match the entire one-field JSON written by Kontext.
-    /usr/bin/perl -T -MFcntl=O_RDONLY,O_NOFOLLOW,O_NONBLOCK -e '
-        sysopen(my $fh, $ARGV[0], O_RDONLY | O_NOFOLLOW | O_NONBLOCK) or exit 1;
+    # Pin the checked directory even if its path is replaced before the file open.
+    /usr/bin/perl -T -MFcntl=O_RDONLY,O_DIRECTORY,O_NOFOLLOW,O_NONBLOCK -e '
+        sysopen(my $dir_fh, $ARGV[0], O_RDONLY | O_DIRECTORY | O_NOFOLLOW) or exit 1;
+        my @dir = stat($dir_fh);
+        @dir && -d _ && $dir[4] == 0 && ($dir[2] & 07777) == 0755 or exit 1;
+        chdir($dir_fh) or exit 1;
+        sysopen(my $fh, "installation.json", O_RDONLY | O_NOFOLLOW | O_NONBLOCK) or exit 1;
         my @st = stat($fh);
-        @st && -f _ && $st[7] <= 256 or exit 1;
+        @st && -f _ && ($st[2] & 07777) == 0600 && $st[7] <= 256 or exit 1;
         my $n = sysread($fh, my $data, 257);
         defined($n) && $n == $st[7] && $n <= 256 or exit 1;
         my $ws = qr/[ \r\n\t]*/;
         $data =~ /\A$ws\{$ws"installation_id"$ws:$ws"(ins_[A-Za-z0-9_-]{32})"$ws\}$ws\z/ or exit 1;
         print $1;
-    ' "$ID_FILE"
+    ' "${ID_FILE%/*}"
 }
 
 rm -f "$LEGACY_ARGS_FILE" || echo "Cowork EDR: could not clear legacy host reference" >&2
-if [ -L "$ARGS_FILE" ] || ! installation_id=$(read_id); then
+if [ -L "$ARGS_FILE" ]; then
+    rm -f "$ARGS_FILE" || skip "could not clear host reference symlink"
+fi
+if ! installation_id=$(read_id); then
     rm -f "$ARGS_FILE" || skip "could not clear host reference"
     exit 0
 fi

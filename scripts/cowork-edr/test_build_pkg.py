@@ -183,6 +183,33 @@ class BuildTest(unittest.TestCase):
             with self.subTest(output=output), self.assertRaises(ValueError):
                 pkg.check_team(output, TEAM)
 
+    @staticmethod
+    def fake_distribution(payload, package, version, signed_at):
+        package.write_bytes(b"distribution")
+
+    def test_qa_builds_cannot_publish_a_release_manifest(self):
+        for options in ([], ["--sign-identity", "Developer ID Installer: Example"]):
+            args = pkg.parse_args(self.argv + options)
+            with self.subTest(options=options), patch.object(pkg, "verify", return_value=self.info), \
+                    patch.object(pkg, "build_distribution", self.fake_distribution), patch.object(pkg, "sign") as sign:
+                result = pkg.build(args)
+                self.assertEqual(sign.called, bool(options))
+                self.assertFalse((self.output / "manifest.json").exists())
+                qa = self.output / "manifest-unsigned.json"
+                self.assertEqual(result, json.loads(qa.read_text()))
+                self.assertNotIn("teamId", result)
+                self.assertIs(result["signed"], False)
+                self.assertIs(result["notarized"], False)
+                qa.unlink()
+
+    def test_qa_build_refuses_to_overwrite_a_release(self):
+        self.output.mkdir()
+        release = self.output / "manifest.json"
+        release.write_text("existing release")
+        with self.assertRaisesRegex(ValueError, "separate QA output directory"):
+            pkg.build(pkg.parse_args(self.argv))
+        self.assertEqual(release.read_text(), "existing release")
+
     def test_notarized_manifest_hashes_the_stapled_package(self):
         with patch.dict(os.environ, {"NOTARY_KEYCHAIN_PROFILE": "profile"}):
             args = pkg.parse_args(self.argv + ["--sign-identity", "Developer ID Installer: Example",
@@ -248,6 +275,7 @@ class BuildTest(unittest.TestCase):
         self.assertEqual((self.output / filename).read_bytes(), b"stapled")
         self.assertEqual((self.output / "SHA256SUMS").read_text(), f"{digest}  {filename}\n")
         self.assertEqual(result, json.loads((self.output / "manifest.json").read_text()))
+        self.assertFalse((self.output / "manifest-unsigned.json").exists())
         self.assertRegex(result.pop("publishedAt"), r"^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ$")
         self.assertEqual(result, {
             "schemaVersion": "kontext-cowork-edr-releases-v1", "version": VERSION,
@@ -263,12 +291,21 @@ class BuildTest(unittest.TestCase):
         with patch.dict(os.environ, {"NOTARY_KEYCHAIN_PROFILE": "profile"}):
             args = pkg.parse_args(self.argv + ["--sign-identity", "Example", "--notarize"])
         for certificate, count in ((CERTIFICATE.replace(TEAM, "WRONGTEAM0"), 2), (CERTIFICATE, 3)):
-            (self.root / "signed.pkg").touch()
-            responses = [None, subprocess.CompletedProcess([], 0, certificate),
-                         subprocess.CompletedProcess([], 0, '{"status":"Invalid"}')]
-            with patch.object(subprocess, "run", side_effect=responses) as run, self.assertRaises(ValueError):
-                pkg.sign(self.root / "release.pkg", args)
-            self.assertEqual(run.call_count, count)
+            def run(cmd, **kwargs):
+                if cmd[0] == "productsign":
+                    cmd[-1].write_bytes(b"signed")
+                elif cmd[0] == "pkgutil":
+                    return subprocess.CompletedProcess(cmd, 0, certificate)
+                else:
+                    self.assertEqual(cmd[:2], ["xcrun", "notarytool"])
+                    return subprocess.CompletedProcess(cmd, 0, '{"status":"Invalid"}')
+
+            with self.subTest(certificate=certificate), patch.object(pkg, "verify", return_value=self.info), \
+                    patch.object(pkg, "build_distribution", self.fake_distribution), \
+                    patch.object(subprocess, "run", side_effect=run) as commands, self.assertRaises(ValueError):
+                pkg.build(args)
+            self.assertEqual(commands.call_count, count)
+            self.assertEqual(list(self.output.iterdir()), [])
 
     def test_unsigned_xar_normalization(self):
         source, target = self.root / "input.pkg", self.root / "output.pkg"
@@ -303,27 +340,43 @@ class PostinstallTest(unittest.TestCase):
         self.legacy = self.dest / "kontext-cowork-edr.args"
         self.source = self.root / "Kontext/installation.json"
         self.source.parent.mkdir()
+        self.source.parent.chmod(0o755)
         script = (HERE / "postinstall").read_text()
         self.assertEqual(script.count("/Library/Application Support/"), 2)
+        # Only the test copy trusts the unprivileged owner of the temporary directory.
+        self.assertIn("$dir[4] == 0", script)
+        script = script.replace("$dir[4] == 0", f"$dir[4] == {os.getuid()}")
         self.script = self.root / "postinstall"
         self.script.write_text('''stat() { echo 0:755; }
 chown() { [ "$1" = root:wheel ] && [ -f "$2" ]; }
 ''' + script.replace("/Library/Application Support/", "$ROOT/"))
 
-    def install(self):
-        result = subprocess.run(["/bin/sh", self.script], cwd=self.root, timeout=5,
+    def write_source(self, data):
+        self.source.write_bytes(data)
+        self.source.chmod(0o600)
+
+    def install(self, volume="/"):
+        result = subprocess.run(["/bin/sh", self.script, "test.pkg", "/", volume], cwd=self.root, timeout=5,
                                 env={"ROOT": str(self.root)}, capture_output=True, text=True)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(list(self.dest.glob(".args.*")), [])
         return result.stderr
+
+    def test_non_root_target_volume_leaves_host_files_untouched(self):
+        self.write_source(self.valid)
+        self.args.write_text("stale")
+        self.legacy.write_text("legacy")
+        self.assertIn("non-root target volume", self.install("/Volumes/Other"))
+        self.assertEqual(self.args.read_text(), "stale")
+        self.assertEqual(self.legacy.read_text(), "legacy")
+        self.assertEqual(self.source.read_bytes(), self.valid)
 
     def test_atomic_replacement_and_size_boundary(self):
         self.args.write_text("stale")
         self.legacy.write_text("legacy")
         old = self.root / "old"
         os.link(self.args, old)
-        self.source.write_bytes(self.valid.ljust(256))
-        self.source.chmod(0o600)
+        self.write_source(self.valid.ljust(256))
         self.install()
         self.assertEqual(old.read_text(), "stale")
         self.assertEqual(self.args.read_text(), self.token)
@@ -333,6 +386,7 @@ chown() { [ "$1" = root:wheel ] && [ -f "$2" ]; }
     def test_missing_symlink_fifo_and_directory_clear_stale_args(self):
         other = self.root / "other"
         other.write_bytes(self.valid)
+        other.chmod(0o600)
         for kind in ("missing", "symlink", "fifo", "directory"):
             with self.subTest(kind=kind):
                 if kind == "symlink":
@@ -350,6 +404,44 @@ chown() { [ "$1" = root:wheel ] && [ -f "$2" ]; }
                     self.source.unlink()
         self.assertEqual(other.read_bytes(), self.valid)
 
+    def test_unsafe_source_permissions_clear_stale_args(self):
+        self.write_source(self.valid)
+        for directory, file in ((0o777, 0o600), (0o1755, 0o600), (0o755, 0o666),
+                                (0o755, 0o644), (0o755, 0o1600)):
+            with self.subTest(directory=directory, file=file):
+                self.source.parent.chmod(directory)
+                self.source.chmod(file)
+                self.args.write_text("stale")
+                self.legacy.write_text("legacy")
+                self.install()
+                self.assertFalse(self.args.exists())
+                self.assertFalse(self.legacy.exists())
+
+    def test_symlinked_source_directory_clears_stale_args(self):
+        self.write_source(self.valid)
+        other = self.source.parent.rename(self.root / "other")
+        self.source.parent.symlink_to(other)
+        self.args.write_text("stale")
+        self.install()
+        self.assertFalse(self.args.exists())
+
+    def test_source_directory_replacement_cannot_redirect_open(self):
+        self.write_source(self.valid)
+        replacement = self.root / "replacement"
+        replacement.mkdir()
+        replacement.chmod(0o755)
+        other = replacement / self.source.name
+        other.write_bytes(self.valid.replace(b"Ab9_", b"Xy1_"))
+        other.chmod(0o600)
+        script = self.script.read_text().replace("chdir($dir_fh)", """
+            rename("Kontext", "original") or die $!;
+            rename("replacement", "Kontext") or die $!;
+            chdir($dir_fh)""")
+        self.script.write_text(script)
+        self.install()
+        self.assertTrue((self.root / "original").is_dir())
+        self.assertEqual(self.args.read_text(), self.token)
+
     def test_invalid_input_clears_stale_args(self):
         for data in (b"", self.valid.ljust(257, b"\n"), self.valid + b"\0", self.valid + self.valid,
                      self.valid.replace(b"}", b',"other":1}'), self.valid.replace(b"ins_", b"INS_"),
@@ -357,7 +449,7 @@ chown() { [ "$1" = root:wheel ] && [ -f "$2" ]; }
                      self.valid.replace(b"0-Z_", b"0+Z_"), self.valid.replace(b"0-Z_", b"0\nZ_"),
                      self.valid.replace(b"0-Z_", b"$(touch injected)"), self.valid + b"; touch injected"):
             with self.subTest(data=data):
-                self.source.write_bytes(data)
+                self.write_source(data)
                 self.args.write_text("stale")
                 self.legacy.write_text("legacy")
                 self.install()
@@ -366,7 +458,7 @@ chown() { [ "$1" = root:wheel ] && [ -f "$2" ]; }
                 self.assertFalse((self.root / "injected").exists())
 
     def test_destination_symlinks_are_never_followed(self):
-        self.source.write_bytes(self.valid)
+        self.write_source(self.valid)
         target = self.root / "target"
         target.write_text("safe")
         for valid in (True, False):
@@ -376,13 +468,18 @@ chown() { [ "$1" = root:wheel ] && [ -f "$2" ]; }
                 self.args.symlink_to(target)
                 self.legacy.symlink_to(target)
                 self.install()
-                for path in (self.args, self.legacy):
-                    self.assertFalse(path.is_symlink())
-                    self.assertFalse(path.exists())
+                self.assertFalse(self.legacy.is_symlink())
+                self.assertFalse(self.legacy.exists())
+                self.assertFalse(self.args.is_symlink())
+                if valid:
+                    self.assertEqual(self.args.read_text(), self.token)
+                    self.args.unlink()
+                else:
+                    self.assertFalse(self.args.exists())
                 self.assertEqual(target.read_text(), "safe")
         self.dest.rmdir()
         self.dest.symlink_to(self.source.parent)
-        self.source.write_bytes(self.valid)
+        self.write_source(self.valid)
         self.legacy.write_text("untouched")
         self.assertIn("unsafe staging directory", self.install())
         self.assertEqual(self.legacy.read_text(), "untouched")
@@ -391,7 +488,7 @@ chown() { [ "$1" = root:wheel ] && [ -f "$2" ]; }
     def test_directory_at_args_path_does_not_break_install(self):
         self.args.mkdir()
         self.legacy.write_text("stale")
-        self.source.write_bytes(self.valid)
+        self.write_source(self.valid)
         self.assertIn("unexpected host reference file type", self.install())
         self.assertFalse(self.legacy.exists())
         self.source.unlink()
@@ -399,7 +496,7 @@ chown() { [ "$1" = root:wheel ] && [ -f "$2" ]; }
         self.assertEqual(list(self.args.iterdir()), [])
 
     def test_failed_write_cleans_temporary_file(self):
-        self.source.write_bytes(self.valid)
+        self.write_source(self.valid)
         self.script.write_text(self.script.read_text().replace('chown() {', 'chown() { return 1;'))
         self.assertIn("could not update host reference", self.install())
         self.assertFalse(self.args.exists())

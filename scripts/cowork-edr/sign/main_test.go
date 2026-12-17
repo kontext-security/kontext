@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"crypto"
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/sha256"
@@ -40,7 +41,9 @@ func TestDetachedSignatureWithExternalSigner(t *testing.T) {
 		t.Fatal(err)
 	}
 	sig := p.(*packet.Signature)
-	if sig.SigType != packet.SigTypeBinary || sig.SigLifetimeSecs == nil || *sig.SigLifetimeSecs != defaultSigDays*24*60*60 || len(sig.Notations) != 0 || sig.PolicyURI != "" {
+	if sig.Version != 4 || sig.PubKeyAlgo != packet.PubKeyAlgoECDSA || sig.SigType != packet.SigTypeBinary ||
+		sig.SigLifetimeSecs == nil || *sig.SigLifetimeSecs != defaultSigDays*24*60*60 ||
+		len(sig.Notations) != 0 || sig.PolicyURI != "" || sig.EmbeddedSignature != nil {
 		t.Fatalf("unexpected signature constraints: %+v", sig)
 	}
 }
@@ -109,7 +112,8 @@ func TestVerifyArchive(t *testing.T) {
 		}
 	})
 	var noExpiry bytes.Buffer
-	if err := openpgp.DetachSign(&noExpiry, entity, bytes.NewReader(archive), nil); err != nil {
+	config := &packet.Config{NonDeterministicSignaturesViaNotation: new(bool)}
+	if err := openpgp.DetachSign(&noExpiry, entity, bytes.NewReader(archive), config); err != nil {
 		t.Fatal(err)
 	}
 	corrupt := bytes.Clone(signature)
@@ -131,6 +135,81 @@ func TestVerifyArchive(t *testing.T) {
 			if result, err := verifyArchive(entity, bytes.NewReader(test.archive), test.sig, test.at); err == nil || result != nil {
 				t.Fatal("accepted invalid signature")
 			}
+		})
+	}
+}
+
+func requireFormatRejection(t *testing.T, entity *openpgp.Entity, archive, signature []byte) {
+	t.Helper()
+	if _, _, err := openpgp.VerifyDetachedSignatureAndHash(openpgp.EntityList{entity},
+		bytes.NewReader(archive), bytes.NewReader(signature), []crypto.Hash{crypto.SHA256}, nil); err != nil {
+		t.Fatalf("expected a cryptographically valid signature: %v", err)
+	}
+	if result, err := verifyArchive(entity, bytes.NewReader(archive), signature, time.Now()); err == nil || result != nil {
+		t.Fatal("accepted a forbidden signature format")
+	}
+}
+
+func TestVerifyArchiveRejectsOtherVersionsAndAlgorithms(t *testing.T) {
+	for name, config := range map[string]*packet.Config{
+		"v6 ECDSA": {Algorithm: packet.PubKeyAlgoECDSA, Curve: packet.CurveNistP256, V6Keys: true},
+		"v4 EdDSA": {Algorithm: packet.PubKeyAlgoEdDSA, Curve: packet.Curve25519},
+	} {
+		t.Run(name, func(t *testing.T) {
+			entity, err := openpgp.NewEntity("Test", "", "test@example.test", config)
+			if err != nil {
+				t.Fatal(err)
+			}
+			archive := []byte("signed archive")
+			var encoded bytes.Buffer
+			config.SigLifetimeSecs = 86400
+			config.NonDeterministicSignaturesViaNotation = new(bool)
+			if err := openpgp.DetachSign(&encoded, entity, bytes.NewReader(archive), config); err != nil {
+				t.Fatal(err)
+			}
+			requireFormatRejection(t, entity, archive, encoded.Bytes())
+		})
+	}
+}
+
+func TestVerifyArchiveRejectsForbiddenSubpackets(t *testing.T) {
+	entity, err := openpgp.NewEntity("Test", "", "test@example.test", &packet.Config{
+		Algorithm: packet.PubKeyAlgoECDSA, Curve: packet.CurveNistP256,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	archive := []byte("signed archive")
+	now := time.Now().UTC()
+	config := &packet.Config{NonDeterministicSignaturesViaNotation: new(bool)}
+	sign := func(t *testing.T, sig *packet.Signature) {
+		t.Helper()
+		sig.PubKeyAlgo = packet.PubKeyAlgoECDSA
+		sig.Hash = crypto.SHA256
+		sig.CreationTime = now
+		sig.IssuerKeyId = &entity.PrimaryKey.KeyId
+		sig.SigLifetimeSecs = new(uint32(86400))
+		h := sha256.New()
+		h.Write(archive)
+		if err := sig.Sign(h, entity.PrivateKey, config); err != nil {
+			t.Fatal(err)
+		}
+	}
+	embedded := &packet.Signature{SigType: packet.SigTypePrimaryKeyBinding}
+	sign(t, embedded)
+	for name, sig := range map[string]*packet.Signature{
+		"notation":     {Notations: []*packet.Notation{{Name: "test@example.test", Value: []byte("test")}}},
+		"policy URI":   {PolicyURI: "https://example.test/policy"},
+		"embedded sig": {EmbeddedSignature: embedded},
+	} {
+		t.Run(name, func(t *testing.T) {
+			sig.SigType = packet.SigTypeBinary
+			sign(t, sig)
+			var encoded bytes.Buffer
+			if err := sig.Serialize(&encoded); err != nil {
+				t.Fatal(err)
+			}
+			requireFormatRejection(t, entity, archive, encoded.Bytes())
 		})
 	}
 }

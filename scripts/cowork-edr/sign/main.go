@@ -245,6 +245,10 @@ func verifyArchive(entity *openpgp.Entity, archive io.Reader, signature []byte, 
 	if sig.SigType != packet.SigTypeBinary || !bytes.Equal(sig.IssuerFingerprint, primary.PrimaryKey.Fingerprint) {
 		return nil, errors.New("expected binary signature from approved primary key")
 	}
+	if sig.Version != 4 || sig.PubKeyAlgo != packet.PubKeyAlgoECDSA ||
+		len(sig.Notations) != 0 || sig.PolicyURI != "" || sig.EmbeddedSignature != nil {
+		return nil, errors.New("expected v4 ECDSA signature without notations, policy URI or embedded signature")
+	}
 	if sig.SigLifetimeSecs == nil || *sig.SigLifetimeSecs == 0 || *sig.SigLifetimeSecs > maxSigDays*24*60*60 {
 		return nil, errors.New("invalid or missing signature lifetime")
 	}

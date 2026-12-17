@@ -238,7 +238,7 @@ def sign(package: Path, args) -> None:
         subprocess.run(["spctl", "-a", "-vv", "-t", "install", package], check=True)
 
 
-def release_manifest(args, version: str, package: Path, signature: Path, verified: dict) -> dict:
+def package_metadata(args, version: str, package: Path, signature: Path, verified: dict) -> dict:
     return {
         "schemaVersion": "kontext-cowork-edr-releases-v1",
         "version": version,
@@ -250,7 +250,6 @@ def release_manifest(args, version: str, package: Path, signature: Path, verifie
         "signatureSha256": sha256(signature),
         "signatureExpiresAt": verified["expiresAt"],
         "publishedAt": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
-        "teamId": args.expected_team_id,
         "bundleIdentifier": IDENTIFIER,
         "vendorId": VENDOR,
         "minClaudeDesktopVersion": args.min_claude_desktop,
@@ -259,6 +258,9 @@ def release_manifest(args, version: str, package: Path, signature: Path, verifie
 
 def build(args) -> dict:
     args.output.mkdir(parents=True, exist_ok=True)
+    release = bool(args.sign_identity and args.notarize)
+    if not release and os.path.lexists(args.output / "manifest.json"):
+        raise ValueError("use a separate QA output directory without a release manifest")
     with tempfile.TemporaryDirectory(dir=args.output.resolve()) as tmp:
         work = Path(tmp)
         # Verify the exact private copies that pkgbuild will consume.
@@ -274,10 +276,15 @@ def build(args) -> dict:
         build_distribution(payload, package, version, verified["signedAt"])
         if args.sign_identity:
             sign(package, args)
-        manifest = release_manifest(args, version, package, signature, verified)
+        manifest = package_metadata(args, version, package, signature, verified)
+        if release:
+            metadata = work / "manifest.json"
+            manifest["teamId"] = args.expected_team_id
+        else:
+            metadata = work / "manifest-unsigned.json"
+            manifest.update(signed=False, notarized=False)
         sums = work / "SHA256SUMS"
         sums.write_text(f"{manifest['sha256']}  {package.name}\n")
-        metadata = work / "manifest.json"
         metadata.write_text(json.dumps(manifest, indent=2) + "\n")
         for path in (package, sums, metadata):
             path.chmod(0o644)
