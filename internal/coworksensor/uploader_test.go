@@ -573,6 +573,7 @@ func TestShipperRetryAfter(t *testing.T) {
 			{503, "120", 10 * time.Second},
 			{429, "999999999999999999999999", 10 * time.Second},
 			{503, "-1", 2 * time.Second},
+			{429, "+5", 2 * time.Second},
 			{429, "1.5", 2 * time.Second},
 			{500, "9", 2 * time.Second},
 		} {

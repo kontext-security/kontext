@@ -643,14 +643,23 @@ func (s *Shipper) withRetryAfter(resp *http.Response, err error) error {
 	if resp.StatusCode != http.StatusTooManyRequests && resp.StatusCode != http.StatusServiceUnavailable {
 		return err
 	}
-	seconds, parseErr := strconv.ParseUint(resp.Header.Get("Retry-After"), 10, 64)
-	if parseErr != nil && !errors.Is(parseErr, strconv.ErrRange) {
+	header := resp.Header.Get("Retry-After")
+	if header == "" {
 		return err
 	}
-	// Cap before converting to nanoseconds, even for an overflowing integer.
+	for i := 0; i < len(header); i++ {
+		if header[i] < '0' || header[i] > '9' {
+			return err
+		}
+	}
+	seconds, parseErr := strconv.ParseInt(header, 10, 64)
 	delay := s.opts.MaxBackoff
-	if seconds <= uint64(delay/time.Second) {
-		delay = time.Duration(seconds) * time.Second
+	if parseErr == nil {
+		if maxSeconds := int64(delay / time.Second); seconds <= maxSeconds {
+			delay = time.Duration(seconds) * time.Second
+		}
+	} else if !errors.Is(parseErr, strconv.ErrRange) {
+		return err
 	}
 	return &retryAfterError{err, delay}
 }
