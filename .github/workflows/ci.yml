@@ -46,7 +46,7 @@ jobs:
 
       - name: Verify Cowork installer, signer and dual-architecture package
         run: |
-          python3 scripts/cowork-edr/test_installer.py
+          python3 -m unittest discover -s scripts/cowork-edr -p 'test_*.py' -v
           (cd scripts/cowork-edr/sign && go test ./...)
           python3 scripts/cowork-edr/build.py --output "$RUNNER_TEMP/cowork-edr"
 
