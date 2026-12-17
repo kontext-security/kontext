@@ -51,8 +51,9 @@ if [ -n "$CFG_SRC" ]; then
     if [ "$cfg_size" -le 2 ] || [ "$cfg_size" -gt 32768 ]; then
         die "COWORK_EDR_INTEGRATION_CONFIG_FILE size out of bounds ($cfg_size bytes)" 3
     fi
-    removal='{"action":"uninstall"}'
-    if [ "$cfg_size" -eq "${#removal}" ] && grep -Fxq "$removal" "$CFG_SRC"; then
+    if [ "$cfg_size" -le 256 ] &&
+        [ "$(LC_ALL=C tr -dc '\000' < "$CFG_SRC" | wc -c)" -eq 0 ] &&
+        LC_ALL=C tr '\r\n\t' '   ' < "$CFG_SRC" | LC_ALL=C grep -Eq '^ *\{ *"action" *: *"uninstall" *\} *$'; then
         exec /bin/sh "$HERE/uninstall.sh"
     fi
 elif [ ! -f "$ETC/enroll.json" ]; then
