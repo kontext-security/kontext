@@ -32,9 +32,11 @@ import (
 )
 
 const (
-	fingerprint    = "BBBDFE996C02A0E482F116A6DE2037B4E5CF93B9"
-	defaultSigDays = 180
-	maxSigDays     = 730 // Anthropic Partner Guide §3.4 item 7 cap (2 years = 730 days)
+	fingerprint       = "BBBDFE996C02A0E482F116A6DE2037B4E5CF93B9"
+	defaultSigDays    = 180
+	maxSigDays        = 730 // Anthropic Partner Guide §3.4 item 7 cap (2 years = 730 days)
+	maxPublicKeyBytes = 64 << 10
+	maxSignatureBytes = 16 << 10
 )
 
 type kmsSigner struct {
@@ -182,8 +184,24 @@ func signArchive(entity *openpgp.Entity, signer crypto.Signer, archive []byte, s
 	return out.Bytes(), nil
 }
 
+func readBoundedFile(path string, limit int64) ([]byte, error) {
+	file, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer file.Close()
+	data, err := io.ReadAll(io.LimitReader(file, limit+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(data)) > limit {
+		return nil, fmt.Errorf("%s exceeds %d bytes", path, limit)
+	}
+	return data, nil
+}
+
 func approvedKey(path string) (*openpgp.Entity, error) {
-	armored, err := os.ReadFile(path)
+	armored, err := readBoundedFile(path, maxPublicKeyBytes)
 	if err != nil {
 		return nil, err
 	}
@@ -260,7 +278,7 @@ func verify(args []string, out io.Writer) error {
 	if err != nil {
 		return err
 	}
-	signature, err := os.ReadFile(*signaturePath)
+	signature, err := readBoundedFile(*signaturePath, maxSignatureBytes)
 	if err != nil {
 		return err
 	}

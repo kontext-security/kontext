@@ -12,6 +12,7 @@ import struct
 import subprocess
 import tarfile
 import tempfile
+from typing import Optional
 from urllib.parse import urlsplit
 import xml.etree.ElementTree as ET
 import zlib
@@ -21,7 +22,9 @@ FINGERPRINT = "BBBDFE996C02A0E482F116A6DE2037B4E5CF93B9"
 IDENTIFIER = "security.kontext.cowork-edr"
 VENDOR = "06a9bcc2a0ed47cb8029fe34a059a5e8"
 ARCHIVE = "kontext-cowork-edr.tar.gz"
-DESTINATION = "Library/Application Support/KontextCoworkEDR"
+DESTINATION = "/Library/Application Support/KontextCoworkEDR"
+PAYLOAD_FILES = {".", f"./{ARCHIVE}", f"./{ARCHIVE}.sig"}
+APPLEDOUBLE_FILES = {f"./._{ARCHIVE}", f"./._{ARCHIVE}.sig"}
 
 
 def parse_args(argv=None):
@@ -80,7 +83,7 @@ def verify(archive: Path, signature: Path, public_key: Path) -> dict:
     return info
 
 
-def sensor_version(archive: Path, filename: str, expected: str) -> str:
+def sensor_version(archive: Path, filename: str, expected: Optional[str]) -> str:
     with tarfile.open(archive, "r:gz") as tar:
         manifests = [entry for entry in tar if entry.name == "manifest.json"]
         if len(manifests) != 1 or not manifests[0].isfile() or manifests[0].size > 65536:
@@ -99,25 +102,25 @@ def sensor_version(archive: Path, filename: str, expected: str) -> str:
 
 
 def normalize_pkg(source: Path, target: Path) -> None:
-    # pkgbuild records local timestamps, user names and inodes in the unsigned
-    # XAR table of contents. Drop these optional fields before productsign.
-    # The heap offsets are relative to the end of the TOC, so all four package
-    # members (including the BOM and payload) can be copied byte for byte.
+    # Strip local metadata from the distribution and nested component before
+    # productsign. Heap offsets are relative to the end of the XAR TOC.
     header = struct.Struct(">4sHHQQI")
     with source.open("rb") as src, target.open("wb") as dst:
         magic, size, version, compressed, length, algorithm = header.unpack(src.read(header.size))
         if (magic, size, version, algorithm) != (b"xar!", header.size, 1, 1):
-            raise ValueError("unexpected pkgbuild XAR format")
+            raise ValueError("unexpected productbuild XAR format")
         raw = src.read(compressed)
-        if hashlib.sha1(raw).digest() != src.read(20):
+        # XAR v1 headers require a SHA-1 TOC checksum (algorithm=1); integrity
+        # for distribution comes from productsign and our SHA-256 manifest.
+        if hashlib.sha1(raw, usedforsecurity=False).digest() != src.read(20):
             raise ValueError("invalid XAR table checksum")
         xml = zlib.decompress(raw)
         root = ET.fromstring(xml)
         toc = root.find("toc")
         if (len(xml) != length or toc is None or toc.findtext("checksum/offset") != "0"
                 or toc.findtext("checksum/size") != "20" or toc.find("signature") is not None):
-            raise ValueError("expected unsigned pkgbuild output")
-        for parent in [toc, *toc.findall("file")]:
+            raise ValueError("expected unsigned productbuild output")
+        for parent in [toc, *toc.iter("file")]:
             for field in list(parent):
                 if field.tag in {"creation-time", "inode", "deviceno", "uid", "user", "gid", "group",
                                  "atime", "mtime", "ctime", "FinderCreateTime"}:
@@ -126,32 +129,80 @@ def normalize_pkg(source: Path, target: Path) -> None:
         raw = zlib.compress(xml)
         dst.write(header.pack(magic, size, version, len(raw), len(xml), algorithm))
         dst.write(raw)
-        dst.write(hashlib.sha1(raw).digest())
+        dst.write(hashlib.sha1(raw, usedforsecurity=False).digest())
         shutil.copyfileobj(src, dst)
 
 
-def build_component(work: Path, package: Path, version: str, signed_at: str) -> None:
+def check_payload(package: Path, *, allow_appledouble: bool = False) -> bool:
+    """Reject missing, duplicate or unexpected paths and report whether cleanup is needed."""
+    result = subprocess.run(["pkgutil", "--payload-files", package], check=True,
+                            text=True, stdout=subprocess.PIPE)
+    entries = result.stdout.splitlines()
+    names = set(entries)
+    allowed = PAYLOAD_FILES | APPLEDOUBLE_FILES if allow_appledouble else PAYLOAD_FILES
+    if len(entries) != len(names) or not PAYLOAD_FILES <= names <= allowed:
+        raise ValueError(f"unexpected package payload: {entries!r}")
+    return names != PAYLOAD_FILES
+
+
+def strip_appledouble(component: Path) -> None:
+    # pkgbuild can synthesize ._* files for com.apple.provenance even in a
+    # pristine staging tree. Filter the archived entries, keeping the BOM
+    # and PackageInfo in sync, before productbuild wraps the component.
+    expanded = component.parent / "expanded"
+    expanded.mkdir()
+    subprocess.run(["xar", "-xf", component], cwd=expanded, check=True)
+    for name in ("Payload", "Scripts"):
+        subprocess.run(["/usr/bin/tar", "--format", "odc", "--options", "gzip:!timestamp",
+                        "-czf", name + ".clean", "--exclude", "./._*", "@" + name],
+                       cwd=expanded, check=True)
+        (expanded / (name + ".clean")).replace(expanded / name)
+    bom = expanded / "Bom"
+    rows = subprocess.run(["lsbom", bom], check=True, text=True, stdout=subprocess.PIPE).stdout
+    records = [row for row in rows.splitlines() if row.partition("\t")[0] not in APPLEDOUBLE_FILES]
+    if sorted(row.partition("\t")[0] for row in records) != sorted(PAYLOAD_FILES):
+        raise ValueError("unexpected component BOM")
+    listing = expanded / "files"
+    listing.write_text("\n".join(records) + "\n")
+    subprocess.run(["mkbom", "-i", listing, bom], check=True)
+    info = ET.parse(expanded / "PackageInfo")
+    payload = info.find("payload")
+    if payload is None or info.getroot().get("install-location") != DESTINATION:
+        raise ValueError("unexpected component PackageInfo")
+    payload.set("numberOfFiles", str(len(records)))
+    info.write(expanded / "PackageInfo", encoding="utf-8", xml_declaration=True)
+    subprocess.run(["xar", "--distribution", "--compression=none", "-cf", component,
+                    "Bom", "PackageInfo", "Payload", "Scripts"], cwd=expanded, check=True)
+
+
+def build_distribution(payload: Path, package: Path, version: str, signed_at: str) -> None:
     epoch = int(datetime.strptime(signed_at, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc).timestamp())
     # Keep git-suffixed releases distinct in the numeric installer receipt.
     prefix = re.match(r"[0-9]+(?:\.[0-9]+){0,2}", version)
     numeric = prefix.group() if prefix else "0"
     if numeric != version:
         numeric += f".{epoch}"
-    root = work / "root"
+    work = package.parent
     scripts = work / "scripts"
     scripts.mkdir()
     shutil.copyfile(HERE / "postinstall", scripts / "postinstall")
-    for folder in (root, scripts):
-        for path in [folder, *folder.rglob("*")]:
+    for folder in (payload, scripts):
+        for path in [folder, *folder.iterdir()]:
             path.chmod(0o755 if path.is_dir() or path.name == "postinstall" else 0o644)
             os.utime(path, (epoch, epoch))
     component = work / "component.pkg"
     subprocess.run(
-        ["pkgbuild", "--root", root, "--scripts", scripts, "--identifier", IDENTIFIER,
-         "--version", numeric, "--install-location", "/", "--ownership", "recommended", component],
+        ["pkgbuild", "--root", payload, "--scripts", scripts, "--identifier", IDENTIFIER,
+         "--version", numeric, "--install-location", DESTINATION, "--ownership", "recommended",
+         "--compression", "legacy", component],
         check=True,
     )
-    normalize_pkg(component, package)
+    if check_payload(component, allow_appledouble=True):
+        strip_appledouble(component)
+    distribution = work / "distribution.pkg"
+    subprocess.run(["productbuild", "--package", component, distribution], check=True)
+    normalize_pkg(distribution, package)
+    check_payload(package)
 
 
 def check_team(output: str, expected: str) -> None:
@@ -177,8 +228,9 @@ def sign(package: Path, args) -> None:
     check_team(result.stdout, args.expected_team_id)
     if args.notarize:
         result = subprocess.run(
-            ["xcrun", "notarytool", "submit", package, "--wait", "--keychain-profile", args.profile,
-             "--output-format", "json"], check=True, text=True, stdout=subprocess.PIPE,
+            ["xcrun", "notarytool", "submit", package, "--wait", "--timeout", "20m",
+             "--keychain-profile", args.profile, "--output-format", "json"],
+            check=True, text=True, stdout=subprocess.PIPE,
         )
         if json.loads(result.stdout)["status"] != "Accepted":
             raise ValueError("Apple did not accept the package for notarization")
@@ -210,8 +262,8 @@ def build(args) -> dict:
     with tempfile.TemporaryDirectory(dir=args.output.resolve()) as tmp:
         work = Path(tmp)
         # Verify the exact private copies that pkgbuild will consume.
-        payload = work / "root" / DESTINATION
-        payload.mkdir(parents=True)
+        payload = work / Path(DESTINATION).name
+        payload.mkdir()
         archive = payload / ARCHIVE
         signature = payload / (ARCHIVE + ".sig")
         shutil.copyfile(args.archive, archive)
@@ -219,7 +271,7 @@ def build(args) -> dict:
         verified = verify(archive, signature, args.public_key)
         version = sensor_version(archive, args.archive.name, args.version)
         package = work / f"kontext-cowork-edr-{version}.pkg"
-        build_component(work, package, version, verified["signedAt"])
+        build_distribution(payload, package, version, verified["signedAt"])
         if args.sign_identity:
             sign(package, args)
         manifest = release_manifest(args, version, package, signature, verified)
@@ -233,8 +285,13 @@ def build(args) -> dict:
         return manifest
 
 
-if __name__ == "__main__":
+def main(argv=None):
     try:
-        print(json.dumps(build(parse_args()), indent=2))
-    except (ValueError, OSError, tarfile.TarError, subprocess.CalledProcessError) as exc:
-        raise SystemExit(str(exc))
+        print(json.dumps(build(parse_args(argv)), indent=2))
+    except (KeyError, ValueError, OSError, EOFError, tarfile.TarError, zlib.error,
+            struct.error, ET.ParseError, subprocess.CalledProcessError) as exc:
+        raise SystemExit(f"build-pkg: {exc}") from None
+
+
+if __name__ == "__main__":
+    main()

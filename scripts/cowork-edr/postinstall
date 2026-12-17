@@ -5,11 +5,19 @@ export LC_ALL=C
 
 EDR_DIR="/Library/Application Support/KontextCoworkEDR"
 ARGS_FILE="$EDR_DIR/kontext-cowork-edr.tar.gz.args"
+LEGACY_ARGS_FILE="$EDR_DIR/kontext-cowork-edr.args"
 ID_FILE="/Library/Application Support/Kontext/installation.json"
 
-# Only replace files inside the private, package-managed destination.
-[ -d "$EDR_DIR" ] && [ ! -L "$EDR_DIR" ] || exit 1
-[ "$(stat -f '%u:%Lp' "$EDR_DIR")" = 0:755 ] || exit 1
+# The host reference is optional. Never write through an unsafe destination.
+skip() {
+    echo "Cowork EDR: $1" >&2
+    exit 0
+}
+
+[ "${3:-/}" = "/" ] || skip "non-root target volume, leaving host references untouched"
+
+[ -d "$EDR_DIR" ] && [ ! -L "$EDR_DIR" ] &&
+    [ "$(stat -f '%u:%Lp' "$EDR_DIR")" = 0:755 ] || skip "unsafe staging directory, leaving host references untouched"
 
 read_id() {
     [ ! -L "${ID_FILE%/*}" ] && [ ! -L "$ID_FILE" ] && [ -f "$ID_FILE" ] || return 1
@@ -27,15 +35,16 @@ read_id() {
     ' "$ID_FILE"
 }
 
-if ! installation_id=$(read_id); then
-    rm -f "$ARGS_FILE"
+rm -f "$LEGACY_ARGS_FILE" || echo "Cowork EDR: could not clear legacy host reference" >&2
+if [ -L "$ARGS_FILE" ] || ! installation_id=$(read_id); then
+    rm -f "$ARGS_FILE" || skip "could not clear host reference"
     exit 0
 fi
 
-[ ! -L "$ARGS_FILE" ] && [ ! -d "$ARGS_FILE" ] || exit 1
-tmp=$(mktemp "$EDR_DIR/.args.XXXXXX")
-trap 'rm -f "$tmp"' EXIT
-printf '%s' "$installation_id" > "$tmp"
-chmod 0644 "$tmp"
-chown root:wheel "$tmp"
-mv -f "$tmp" "$ARGS_FILE"
+[ ! -e "$ARGS_FILE" ] || [ -f "$ARGS_FILE" ] || skip "unexpected host reference file type"
+tmp=$(mktemp "$EDR_DIR/.args.XXXXXX") || skip "could not create temporary host reference"
+trap 'rm -f "$tmp" || echo "Cowork EDR: could not clean up temporary host reference" >&2' EXIT
+printf '%s' "$installation_id" > "$tmp" &&
+    chmod 0644 "$tmp" &&
+    chown root:wheel "$tmp" &&
+    mv -f "$tmp" "$ARGS_FILE" || skip "could not update host reference"

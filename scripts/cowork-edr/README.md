@@ -28,9 +28,17 @@ python3 scripts/cowork-edr/build-pkg.py --archive "$archive" \
 (cd "$output/macos" && shasum -a 256 -c SHA256SUMS)
 ```
 
-This creates an unsigned QA installer. For distribution, set `NOTARY_KEYCHAIN_PROFILE` to an existing notarytool keychain profile and add `--sign-identity "$installer_identity" --notarize` to the build command. The packager checks the Developer ID Installer certificate against team `GB932D44Y3` before submission. It writes the package digest and release manifest after stapling and Gatekeeper assessment. The manifest's `teamId` is the expected team even for unsigned builds.
+The output is a macOS distribution `.pkg`, unsigned by default for QA. `productbuild` wraps one `pkgbuild` component for MDM deployment. Its install location is `/Library/Application Support/KontextCoworkEDR`. The component owns that directory and the two files `kontext-cowork-edr.tar.gz` and `kontext-cowork-edr.tar.gz.sig`. Neither parent directory appears in the bill of materials.
 
-The installer stages the archive and signature under `/Library/Application Support/KontextCoworkEDR`. At install time, it reads the system installation ID with macOS Perl and writes it as a single host reference. Missing or invalid identity data clears any stale reference. The managed profile still supplies enrolment credentials separately.
+On some Macs, `pkgbuild` creates AppleDouble files for extended attributes such as `com.apple.provenance`. The builder strips those sidecars and updates the component receipt. It rejects a final `pkgutil --payload-files` listing that differs from the directory and two files above. Tool versions and host metadata can still affect package bytes. Use the SHA-256 of the actual distribution you deploy.
+
+For managed deployment, set `NOTARY_KEYCHAIN_PROFILE` to an existing notarytool keychain profile and add `--sign-identity "$installer_identity" --notarize` to the build command. The packager signs the distribution with `productsign` and checks the Developer ID Installer certificate against team `GB932D44Y3` with `pkgutil --check-signature` before submission. It writes the package digest and release manifest after stapling and Gatekeeper assessment. The manifest's `teamId` is the expected team even for unsigned builds.
+
+### Host reference at install time
+
+On each install to the startup volume (`/`), `postinstall` reads `/Library/Application Support/Kontext/installation.json` with macOS Perl. It writes a valid system `installation_id` to `kontext-cowork-edr.tar.gz.args` and removes the legacy `kontext-cowork-edr.args`. A missing, unreadable or invalid system file clears both names, **including any hand-staged arguments**. A symlink at either argument path is unlinked without following it, and a new reference is written on the next install. The managed profile supplies enrolment credentials separately.
+
+If the system identity appears or changes later, configure MDM self-heal to reinstall the package so the script refreshes the reference. The package installs no background watcher. If the staging directory is missing, symlinked, or lacks root ownership or mode `0755`, the script logs a warning and leaves both paths untouched. Host reference errors do not fail package installation. Repair an unsafe directory before reinstalling.
 
 ## Install and rotate
 

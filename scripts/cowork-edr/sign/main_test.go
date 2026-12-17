@@ -97,6 +97,17 @@ func TestVerifyArchive(t *testing.T) {
 		info.SignedAt.Location() != time.UTC || info.ExpiresAt.Location() != time.UTC {
 		t.Fatalf("unexpected verification metadata: %+v", info)
 	}
+	t.Run("valid signature from a different key", func(t *testing.T) {
+		other, err := openpgp.NewEntity("Other", "", "other@example.test", &packet.Config{
+			Algorithm: packet.PubKeyAlgoECDSA, Curve: packet.CurveNistP256,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if result, err := verifyArchive(other, bytes.NewReader(archive), signature, time.Now()); err == nil || result != nil {
+			t.Fatal("accepted signature from a different key")
+		}
+	})
 	var noExpiry bytes.Buffer
 	if err := openpgp.DetachSign(&noExpiry, entity, bytes.NewReader(archive), nil); err != nil {
 		t.Fatal(err)
@@ -121,6 +132,30 @@ func TestVerifyArchive(t *testing.T) {
 				t.Fatal("accepted invalid signature")
 			}
 		})
+	}
+}
+
+func TestBoundedReads(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "input")
+	for _, limit := range []int{maxPublicKeyBytes, maxSignatureBytes} {
+		if err := os.WriteFile(path, make([]byte, limit), 0600); err != nil {
+			t.Fatal(err)
+		}
+		if data, err := readBoundedFile(path, int64(limit)); err != nil || len(data) != limit {
+			t.Fatalf("read at limit %d: %d bytes, %v", limit, len(data), err)
+		}
+		if err := os.WriteFile(path, make([]byte, limit+1), 0600); err != nil {
+			t.Fatal(err)
+		}
+		var err error
+		if limit == maxPublicKeyBytes {
+			_, err = approvedKey(path)
+		} else {
+			err = verify([]string{"--public-key", "../approved-public-key.asc", "--archive", "unused", "--signature", path}, &bytes.Buffer{})
+		}
+		if err == nil || err.Error() != fmt.Sprintf("%s exceeds %d bytes", path, limit) {
+			t.Fatalf("expected size rejection at %d bytes, got %v", limit+1, err)
+		}
 	}
 }
 

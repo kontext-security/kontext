@@ -11,6 +11,7 @@ import tarfile
 import tempfile
 import unittest
 from unittest.mock import patch
+import xml.etree.ElementTree as ET
 import zlib
 
 HERE = Path(__file__).resolve().parent
@@ -20,6 +21,7 @@ SPEC.loader.exec_module(pkg)
 
 VERSION = "0.1.0-7e70485c4889"
 TEAM = "GB932D44Y3"
+PAYLOAD = ".\n./kontext-cowork-edr.tar.gz\n./kontext-cowork-edr.tar.gz.sig\n"
 CERTIFICATE = f"""Package "release.pkg":
    Status: signed by a developer certificate issued by Apple for distribution
    Certificate Chain:
@@ -93,7 +95,7 @@ class BuildTest(unittest.TestCase):
 
     def test_verification_fails_before_packaging(self):
         args = pkg.parse_args(self.argv)
-        with patch.object(pkg, "build_component") as component, patch.object(subprocess, "run") as run:
+        with patch.object(pkg, "build_distribution") as distribution, patch.object(subprocess, "run") as run:
             for field in ("fingerprint", "archiveSha256"):
                 run.return_value.stdout = json.dumps({**self.info, field: "0" * 64})
                 with self.assertRaises(ValueError):
@@ -101,7 +103,75 @@ class BuildTest(unittest.TestCase):
             run.side_effect = subprocess.CalledProcessError(1, "go")
             with self.assertRaises(subprocess.CalledProcessError):
                 pkg.build(args)
-            component.assert_not_called()
+            distribution.assert_not_called()
+        self.assertEqual(list(self.output.iterdir()), [])
+
+    def test_corrupt_inputs_exit_without_traceback(self):
+        for error in (KeyError("signedAt"), zlib.error("bad compression"),
+                      struct.error("short header"), ET.ParseError("invalid XML")):
+            with self.subTest(error=error), patch.object(pkg, "build", side_effect=error):
+                with self.assertRaises(SystemExit) as result:
+                    pkg.main(self.argv)
+                self.assertEqual(result.exception.code, f"build-pkg: {error}")
+
+    def test_payload_allowlist(self):
+        with patch.object(subprocess, "run") as run:
+            for listing in ("", ".\n", PAYLOAD * 2, PAYLOAD + "./Library\n",
+                            PAYLOAD + "./Library/Application Support\n", PAYLOAD + "./._other\n",
+                            PAYLOAD + "./extra\n", PAYLOAD + "./kontext-cowork-edr.tar.gz.args\n"):
+                run.return_value.stdout = listing
+                with self.subTest(listing=listing), self.assertRaises(ValueError):
+                    pkg.check_payload(self.archive, allow_appledouble=True)
+            run.return_value.stdout = PAYLOAD + "./._kontext-cowork-edr.tar.gz\n"
+            self.assertTrue(pkg.check_payload(self.archive, allow_appledouble=True))
+            with self.assertRaises(ValueError):
+                pkg.check_payload(self.archive)
+
+    def test_appledouble_cleanup_keeps_bom_and_file_count_in_sync(self):
+        component = self.root / "component.pkg"
+        expanded = self.root / "expanded"
+        rows = (".\t40755\t0/0\n"
+                "./kontext-cowork-edr.tar.gz\t100644\t0/0\t7\t123\n"
+                "./kontext-cowork-edr.tar.gz.sig\t100644\t0/0\t10\t456\n")
+        sidecars = ("./._kontext-cowork-edr.tar.gz\t100644\t0/0\t0\t0\n"
+                    "./._kontext-cowork-edr.tar.gz.sig\t100644\t0/0\t0\t0\n")
+
+        def run(cmd, **kwargs):
+            self.assertTrue(kwargs["check"])
+            if cmd[:2] == ["xar", "-xf"]:
+                (expanded / "PackageInfo").write_text(
+                    f'<pkg-info install-location="{pkg.DESTINATION}"><payload numberOfFiles="5"/></pkg-info>')
+            elif cmd[0] == "/usr/bin/tar":
+                self.assertEqual(cmd[-3:-1], ["--exclude", "./._*"])
+                (expanded / cmd[cmd.index("-czf") + 1]).write_text(cmd[-1])
+            elif cmd[0] == "lsbom":
+                return subprocess.CompletedProcess(cmd, 0, rows + sidecars)
+            elif cmd[0] == "mkbom":
+                self.assertEqual(cmd[2].read_text(), rows)
+                self.assertEqual(cmd[-1], expanded / "Bom")
+            elif cmd[:2] == ["xar", "--distribution"]:
+                self.assertEqual(ET.parse(expanded / "PackageInfo").find("payload").get("numberOfFiles"), "3")
+                for name in ("Payload", "Scripts"):
+                    self.assertEqual((expanded / name).read_text(), "@" + name)
+                self.assertIn(component, cmd)
+            else:
+                self.fail(cmd)
+
+        with patch.object(subprocess, "run", side_effect=run) as commands:
+            pkg.strip_appledouble(component)
+        self.assertEqual([call.args[0][0] for call in commands.call_args_list],
+                         ["xar", "/usr/bin/tar", "/usr/bin/tar", "lsbom", "mkbom", "xar"])
+
+    def test_residual_sidecars_stop_distribution_before_signing(self):
+        args = pkg.parse_args(self.argv + ["--sign-identity", "Example"])
+        listing = subprocess.CompletedProcess([], 0, PAYLOAD + "./._kontext-cowork-edr.tar.gz\n")
+        with patch.object(pkg, "verify", return_value=self.info), patch.object(pkg, "sign") as sign, \
+                patch.object(pkg, "strip_appledouble") as strip, patch.object(pkg, "normalize_pkg"), \
+                patch.object(subprocess, "run", side_effect=[None, listing, None, listing]):
+            with self.assertRaisesRegex(ValueError, "unexpected package payload"):
+                pkg.build(args)
+            strip.assert_called_once()
+            sign.assert_not_called()
         self.assertEqual(list(self.output.iterdir()), [])
 
     def test_installer_leaf_only(self):
@@ -121,7 +191,7 @@ class BuildTest(unittest.TestCase):
 
         def run(cmd, **kwargs):
             self.assertTrue(kwargs["check"])
-            calls.append(cmd[0] if cmd[0] != "xcrun" else cmd[1])
+            calls.append(cmd[1] if cmd[0] in ("xcrun", "pkgutil") else cmd[0])
             stdout = ""
             if cmd[0] == "go":
                 self.assertIn("verify", cmd)
@@ -130,8 +200,10 @@ class BuildTest(unittest.TestCase):
                 self.signature.write_bytes(b"replacement")
                 stdout = json.dumps(self.info)
             elif cmd[0] == "pkgbuild":
-                root = cmd[cmd.index("--root") + 1]
-                payload = root / pkg.DESTINATION
+                payload = cmd[cmd.index("--root") + 1]
+                self.assertEqual(payload.name, "KontextCoworkEDR")
+                self.assertEqual(cmd[cmd.index("--install-location") + 1],
+                                 "/Library/Application Support/KontextCoworkEDR")
                 self.assertEqual(sorted(p.name for p in payload.iterdir()), [pkg.ARCHIVE, pkg.ARCHIVE + ".sig"])
                 self.assertEqual(pkg.sha256(payload / pkg.ARCHIVE), self.info["archiveSha256"])
                 self.assertEqual((payload / pkg.ARCHIVE).stat().st_mode & 0o777, 0o644)
@@ -140,14 +212,23 @@ class BuildTest(unittest.TestCase):
                 script = cmd[cmd.index("--scripts") + 1] / "postinstall"
                 self.assertEqual(script.read_bytes(), (HERE / "postinstall").read_bytes())
                 self.assertEqual(script.stat().st_mode & 0o777, 0o755)
-                cmd[-1].write_bytes(b"unsigned")
+                cmd[-1].write_bytes(b"component")
+            elif cmd[:2] == ["pkgutil", "--payload-files"]:
+                self.assertIn(cmd[-1].read_bytes(), (b"component", b"distribution"))
+                stdout = PAYLOAD
+            elif cmd[0] == "productbuild":
+                self.assertEqual(cmd[1], "--package")
+                self.assertEqual(cmd[2].read_bytes(), b"component")
+                cmd[-1].write_bytes(b"distribution")
             elif cmd[0] == "productsign":
+                self.assertEqual(cmd[-2].read_bytes(), b"distribution")
                 cmd[-1].write_bytes(b"signed")
             elif cmd[0] == "pkgutil":
                 self.assertEqual(cmd[1], "--check-signature")
                 stdout = CERTIFICATE
             elif cmd[1] == "notarytool":
                 self.assertIn("--wait", cmd)
+                self.assertEqual(cmd[cmd.index("--timeout") + 1], "20m")
                 self.assertEqual(cmd[cmd.index("--keychain-profile") + 1], "profile")
                 stdout = '{"status":"Accepted"}'
             elif cmd[1] == "stapler":
@@ -160,7 +241,8 @@ class BuildTest(unittest.TestCase):
 
         with patch.object(subprocess, "run", run), patch.object(pkg, "normalize_pkg", Path.replace):
             result = pkg.build(args)
-        self.assertEqual(calls, ["go", "pkgbuild", "productsign", "pkgutil", "notarytool", "stapler", "spctl"])
+        self.assertEqual(calls, ["go", "pkgbuild", "--payload-files", "productbuild", "--payload-files",
+                                 "productsign", "--check-signature", "notarytool", "stapler", "spctl"])
         filename = f"kontext-cowork-edr-{VERSION}.pkg"
         digest = hashlib.sha256(b"stapled").hexdigest()
         self.assertEqual((self.output / filename).read_bytes(), b"stapled")
@@ -193,7 +275,8 @@ class BuildTest(unittest.TestCase):
         outputs = []
         for inode in (1, 2):
             xml = (f'<xar><toc><checksum style="sha1"><offset>0</offset><size>20</size></checksum>'
-                   f'<file><inode>{inode}</inode><name>Payload</name></file></toc></xar>').encode()
+                   f'<file><name>component.pkg</name><file><inode>{inode}</inode>'
+                   f'<name>Payload</name></file></file></toc></xar>').encode()
             raw = zlib.compress(xml)
             header = struct.pack(">4sHHQQI", b"xar!", 28, 1, len(raw), len(xml), 1)
             source.write_bytes(header + raw + hashlib.sha1(raw).digest() + b"payload")
@@ -217,6 +300,7 @@ class PostinstallTest(unittest.TestCase):
         self.dest = self.root / "KontextCoworkEDR"
         self.dest.mkdir()
         self.args = self.dest / "kontext-cowork-edr.tar.gz.args"
+        self.legacy = self.dest / "kontext-cowork-edr.args"
         self.source = self.root / "Kontext/installation.json"
         self.source.parent.mkdir()
         script = (HERE / "postinstall").read_text()
@@ -226,14 +310,16 @@ class PostinstallTest(unittest.TestCase):
 chown() { [ "$1" = root:wheel ] && [ -f "$2" ]; }
 ''' + script.replace("/Library/Application Support/", "$ROOT/"))
 
-    def install(self, expected=0):
+    def install(self):
         result = subprocess.run(["/bin/sh", self.script], cwd=self.root, timeout=5,
                                 env={"ROOT": str(self.root)}, capture_output=True, text=True)
-        self.assertEqual(result.returncode, expected, result.stderr)
+        self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(list(self.dest.glob(".args.*")), [])
+        return result.stderr
 
     def test_atomic_replacement_and_size_boundary(self):
         self.args.write_text("stale")
+        self.legacy.write_text("legacy")
         old = self.root / "old"
         os.link(self.args, old)
         self.source.write_bytes(self.valid.ljust(256))
@@ -241,6 +327,7 @@ chown() { [ "$1" = root:wheel ] && [ -f "$2" ]; }
         self.install()
         self.assertEqual(old.read_text(), "stale")
         self.assertEqual(self.args.read_text(), self.token)
+        self.assertFalse(self.legacy.exists())
         self.assertEqual(self.args.stat().st_mode & 0o777, 0o644)
 
     def test_missing_symlink_fifo_and_directory_clear_stale_args(self):
@@ -255,8 +342,10 @@ chown() { [ "$1" = root:wheel ] && [ -f "$2" ]; }
                 elif kind == "directory":
                     self.source.mkdir()
                 self.args.write_text("stale")
+                self.legacy.write_text("legacy")
                 self.install()
                 self.assertFalse(self.args.exists())
+                self.assertFalse(self.legacy.exists())
                 if kind in ("symlink", "fifo"):
                     self.source.unlink()
         self.assertEqual(other.read_bytes(), self.valid)
@@ -270,25 +359,49 @@ chown() { [ "$1" = root:wheel ] && [ -f "$2" ]; }
             with self.subTest(data=data):
                 self.source.write_bytes(data)
                 self.args.write_text("stale")
+                self.legacy.write_text("legacy")
                 self.install()
                 self.assertFalse(self.args.exists())
+                self.assertFalse(self.legacy.exists())
                 self.assertFalse((self.root / "injected").exists())
 
     def test_destination_symlinks_are_never_followed(self):
         self.source.write_bytes(self.valid)
         target = self.root / "target"
         target.write_text("safe")
-        self.args.symlink_to(target)
-        self.install(expected=1)
-        self.assertTrue(self.args.is_symlink())
-        self.source.unlink()
-        self.install()
-        self.assertFalse(self.args.is_symlink())
-        self.assertEqual(target.read_text(), "safe")
+        for valid in (True, False):
+            with self.subTest(valid=valid):
+                if not valid:
+                    self.source.unlink()
+                self.args.symlink_to(target)
+                self.legacy.symlink_to(target)
+                self.install()
+                for path in (self.args, self.legacy):
+                    self.assertFalse(path.is_symlink())
+                    self.assertFalse(path.exists())
+                self.assertEqual(target.read_text(), "safe")
         self.dest.rmdir()
         self.dest.symlink_to(self.source.parent)
         self.source.write_bytes(self.valid)
-        self.install(expected=1)
+        self.legacy.write_text("untouched")
+        self.assertIn("unsafe staging directory", self.install())
+        self.assertEqual(self.legacy.read_text(), "untouched")
+        self.assertFalse(self.args.exists())
+
+    def test_directory_at_args_path_does_not_break_install(self):
+        self.args.mkdir()
+        self.legacy.write_text("stale")
+        self.source.write_bytes(self.valid)
+        self.assertIn("unexpected host reference file type", self.install())
+        self.assertFalse(self.legacy.exists())
+        self.source.unlink()
+        self.assertIn("could not clear host reference", self.install())
+        self.assertEqual(list(self.args.iterdir()), [])
+
+    def test_failed_write_cleans_temporary_file(self):
+        self.source.write_bytes(self.valid)
+        self.script.write_text(self.script.read_text().replace('chown() {', 'chown() { return 1;'))
+        self.assertIn("could not update host reference", self.install())
         self.assertFalse(self.args.exists())
 
 
