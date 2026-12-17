@@ -4,9 +4,15 @@ import (
 	"bytes"
 	"crypto/ecdsa"
 	"crypto/elliptic"
+	"crypto/sha256"
+	"fmt"
+	"os"
+	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/ProtonMail/go-crypto/openpgp"
+	"github.com/ProtonMail/go-crypto/openpgp/armor"
 	pgpecdsa "github.com/ProtonMail/go-crypto/openpgp/ecdsa"
 	"github.com/ProtonMail/go-crypto/openpgp/packet"
 )
@@ -63,5 +69,92 @@ func TestSigLifetimeBoundsAndKeyExpiry(t *testing.T) {
 	}
 	if _, err := signArchive(entity, signer, archive, 30); err != nil {
 		t.Fatalf("expected 30-day signature under 60-day key to succeed, got: %v", err)
+	}
+}
+
+func TestVerifyArchive(t *testing.T) {
+	entity, err := openpgp.NewEntity("Test", "", "test@example.test", &packet.Config{
+		Algorithm: packet.PubKeyAlgoECDSA, Curve: packet.CurveNistP256,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	private := entity.PrivateKey.PrivateKey.(*pgpecdsa.PrivateKey)
+	signer := &ecdsa.PrivateKey{PublicKey: ecdsa.PublicKey{Curve: elliptic.P256(), X: private.X, Y: private.Y}, D: private.D}
+	archive := []byte("signed archive")
+	signature, err := signArchive(entity, signer, archive, 17)
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().UTC()
+	info, err := verifyArchive(entity, bytes.NewReader(archive), signature, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.Fingerprint != fmt.Sprintf("%X", entity.PrimaryKey.Fingerprint) ||
+		info.ArchiveSHA256 != fmt.Sprintf("%x", sha256.Sum256(archive)) ||
+		info.ExpiresAt.Sub(info.SignedAt) != 17*24*time.Hour ||
+		info.SignedAt.Location() != time.UTC || info.ExpiresAt.Location() != time.UTC {
+		t.Fatalf("unexpected verification metadata: %+v", info)
+	}
+	var noExpiry bytes.Buffer
+	if err := openpgp.DetachSign(&noExpiry, entity, bytes.NewReader(archive), nil); err != nil {
+		t.Fatal(err)
+	}
+	corrupt := bytes.Clone(signature)
+	corrupt[len(corrupt)-1] ^= 1
+	for _, test := range []struct {
+		name         string
+		archive, sig []byte
+		at           time.Time
+	}{
+		{"modified archive", []byte("changed"), signature, now},
+		{"modified signature", archive, corrupt, now},
+		{"truncated", archive, signature[:5], now},
+		{"multiple", archive, bytes.Repeat(signature, 2), now},
+		{"no expiry", archive, noExpiry.Bytes(), now},
+		{"expired", archive, signature, info.ExpiresAt},
+		{"future", archive, signature, info.SignedAt.Add(-time.Second)},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			if result, err := verifyArchive(entity, bytes.NewReader(test.archive), test.sig, test.at); err == nil || result != nil {
+				t.Fatal("accepted invalid signature")
+			}
+		})
+	}
+}
+
+func TestVerifyCommandRejectsUnapprovedKey(t *testing.T) {
+	entity, err := openpgp.NewEntity("Unapproved", "", "test@example.test", &packet.Config{
+		Algorithm: packet.PubKeyAlgoECDSA, Curve: packet.CurveNistP256,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var key bytes.Buffer
+	writer, err := armor.Encode(&key, openpgp.PublicKeyType, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := entity.Serialize(writer); err != nil {
+		t.Fatal(err)
+	}
+	if err := writer.Close(); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(t.TempDir(), "public.asc")
+	if err := os.WriteFile(path, key.Bytes(), 0600); err != nil {
+		t.Fatal(err)
+	}
+	var out bytes.Buffer
+	err = verify([]string{"--public-key", path, "--archive", "unused", "--signature", "unused"}, &out)
+	if err == nil || err.Error() != "public key does not match Anthropic-approved fingerprint" || out.Len() != 0 {
+		t.Fatalf("expected fingerprint rejection without output, got %v, %q", err, out.String())
+	}
+	if _, err := approvedKey("../approved-public-key.asc"); err != nil {
+		t.Fatal(err)
+	}
+	if err := verify([]string{"--archive", "unused"}, &out); err == nil {
+		t.Fatal("accepted missing signature and key")
 	}
 }

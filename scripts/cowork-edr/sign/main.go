@@ -182,7 +182,104 @@ func signArchive(entity *openpgp.Entity, signer crypto.Signer, archive []byte, s
 	return out.Bytes(), nil
 }
 
+func approvedKey(path string) (*openpgp.Entity, error) {
+	armored, err := os.ReadFile(path)
+	if err != nil {
+		return nil, err
+	}
+	entities, err := openpgp.ReadArmoredKeyRing(bytes.NewReader(armored))
+	if err != nil {
+		return nil, err
+	}
+	if len(entities) != 1 || strings.ToUpper(hex.EncodeToString(entities[0].PrimaryKey.Fingerprint)) != fingerprint {
+		return nil, errors.New("public key does not match Anthropic-approved fingerprint")
+	}
+	return entities[0], nil
+}
+
+type verification struct {
+	Fingerprint   string    `json:"fingerprint"`
+	SignedAt      time.Time `json:"signedAt"`
+	ExpiresAt     time.Time `json:"expiresAt"`
+	ArchiveSHA256 string    `json:"archiveSha256"`
+}
+
+func verifyArchive(entity *openpgp.Entity, archive io.Reader, signature []byte, now time.Time) (*verification, error) {
+	// The OpenPGP verifier can search a stream for a matching signer. Accept
+	// exactly one detached packet and only the pinned primary key.
+	reader := bytes.NewReader(signature)
+	p, err := packet.Read(reader)
+	if err != nil {
+		return nil, err
+	}
+	if _, ok := p.(*packet.Signature); !ok || reader.Len() != 0 {
+		return nil, errors.New("expected a single signature packet")
+	}
+	primary := *entity
+	primary.Subkeys = nil
+	hash := sha256.New()
+	sig, _, err := openpgp.VerifyDetachedSignatureAndHash(openpgp.EntityList{&primary},
+		io.TeeReader(archive, hash), bytes.NewReader(signature), []crypto.Hash{crypto.SHA256},
+		&packet.Config{Time: func() time.Time { return now }})
+	if err != nil {
+		return nil, fmt.Errorf("verify archive: %w", err)
+	}
+	if sig.SigType != packet.SigTypeBinary || !bytes.Equal(sig.IssuerFingerprint, primary.PrimaryKey.Fingerprint) {
+		return nil, errors.New("expected binary signature from approved primary key")
+	}
+	if sig.SigLifetimeSecs == nil || *sig.SigLifetimeSecs == 0 || *sig.SigLifetimeSecs > maxSigDays*24*60*60 {
+		return nil, errors.New("invalid or missing signature lifetime")
+	}
+	expires := sig.CreationTime.Add(time.Duration(*sig.SigLifetimeSecs) * time.Second)
+	if now.Before(sig.CreationTime) || !now.Before(expires) {
+		return nil, errors.New("signature outside validity period")
+	}
+	if exp, ok := keyExpiry(entity); ok && !expires.Before(exp) {
+		return nil, errors.New("signature must expire before signing key")
+	}
+	return &verification{
+		Fingerprint:   strings.ToUpper(hex.EncodeToString(primary.PrimaryKey.Fingerprint)),
+		SignedAt:      sig.CreationTime.UTC(),
+		ExpiresAt:     expires.UTC(),
+		ArchiveSHA256: hex.EncodeToString(hash.Sum(nil)),
+	}, nil
+}
+
+func verify(args []string, out io.Writer) error {
+	flags := flag.NewFlagSet("verify", flag.ContinueOnError)
+	archivePath := flags.String("archive", "", "archive to verify")
+	signaturePath := flags.String("signature", "", "detached OpenPGP signature")
+	publicPath := flags.String("public-key", "", "approved OpenPGP public key")
+	if err := flags.Parse(args); err != nil {
+		return err
+	}
+	if flags.NArg() != 0 || *archivePath == "" || *signaturePath == "" || *publicPath == "" {
+		return errors.New("verify requires --archive, --signature and --public-key")
+	}
+	entity, err := approvedKey(*publicPath)
+	if err != nil {
+		return err
+	}
+	signature, err := os.ReadFile(*signaturePath)
+	if err != nil {
+		return err
+	}
+	archive, err := os.Open(*archivePath)
+	if err != nil {
+		return err
+	}
+	defer archive.Close()
+	result, err := verifyArchive(entity, archive, signature, time.Now())
+	if err != nil {
+		return err
+	}
+	return json.NewEncoder(out).Encode(result)
+}
+
 func run() error {
+	if len(os.Args) > 1 && os.Args[1] == "verify" {
+		return verify(os.Args[2:], os.Stdout)
+	}
 	archivePath := flag.String("archive", "", "archive to sign")
 	publicPath := flag.String("public-key", "", "approved OpenPGP public key")
 	version := flag.String("key-version", "1", "existing enabled KMS key version")
@@ -192,18 +289,10 @@ func run() error {
 	if *archivePath == "" || *publicPath == "" {
 		return errors.New("--archive and --public-key are required")
 	}
-	armored, err := os.ReadFile(*publicPath)
+	entity, err := approvedKey(*publicPath)
 	if err != nil {
 		return err
 	}
-	entities, err := openpgp.ReadArmoredKeyRing(bytes.NewReader(armored))
-	if err != nil {
-		return err
-	}
-	if len(entities) != 1 || strings.ToUpper(hex.EncodeToString(entities[0].PrimaryKey.Fingerprint)) != fingerprint {
-		return errors.New("public key does not match Anthropic-approved fingerprint")
-	}
-	entity := entities[0]
 	approved, ok := entity.PrimaryKey.PublicKey.(*pgpecdsa.PublicKey)
 	if !ok || entity.PrimaryKey.PubKeyAlgo != packet.PubKeyAlgoECDSA {
 		return errors.New("expected approved ECDSA key")
