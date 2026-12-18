@@ -676,3 +676,35 @@ func assertHeredocDestructive(t *testing.T, command string, want bool) {
 		t.Fatalf("command %q: destructive = %v (type %s), want %v", command, got, event.Type, want)
 	}
 }
+
+func TestNormalizeHeredocSubstitutionCommentIsNotCommandText(t *testing.T) {
+	// An apostrophe in a comment inside a retained substitution is not a quote.
+	assertHeredocDestructive(t, "cat <<EOF\n$(true # it's fine\n)\nEOF\nrailway volume delete production", true)
+	assertHeredocDestructive(t, "cat <<EOF\n`true # it's fine\n`\nEOF\nrailway volume delete production", true)
+	// Comment text is data, not a command.
+	assertHeredocDestructive(t, "cat <<EOF\n$(true # delete production database\n)\nEOF", false)
+	// A real command after the comment stays visible.
+	assertHeredocDestructive(t, "cat <<EOF\n$(true # note\nrailway volume delete production\n)\nEOF", true)
+}
+
+func TestNormalizeEmptyHeredocAfterContinuedOpeningLine(t *testing.T) {
+	assertHeredocDestructive(t, "cat <<A \\\n<<'a\"b'\nbody\nA\na\"b\nrailway volume delete production", true)
+	assertHeredocDestructive(t, "cat <<'a\"b' \\\n<<A\na\"b\nbody\nA\nrailway volume delete production", true)
+	// Bodies of the continued heredocs are still stripped.
+	assertHeredocDestructive(t, "cat <<A \\\n<<B\ndelete production database\nA\nrm\nB", false)
+}
+
+func TestStripQuotedTextAnsiPrefixAcrossLineContinuation(t *testing.T) {
+	assertHeredocDestructive(t, ": $\\\n'can\\'t'\nrailway volume delete production", true)
+	tests := []struct{ name, in, want string }{
+		{"continuation keeps ANSI-C prefix", "$\\\n'a\\'b' x", "$\\\n     x"},
+		{"continuation before plain quote", "a\\\n'b\\' x", "a\\\n     x"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := stripQuotedText(tt.in); got != tt.want {
+				t.Fatalf("stripQuotedText(%q) = %q, want %q", tt.in, got, tt.want)
+			}
+		})
+	}
+}

@@ -527,12 +527,7 @@ func stripHereDocs(command string, keepParamExp bool) string {
 	lineNext := make(map[int]int)
 	for _, r := range redirects {
 		wordEnd := int(r.Word.End().Offset())
-		lineBodyStart := -1
-		if wordEnd >= 0 && wordEnd <= len(command) {
-			if nl := strings.IndexByte(command[wordEnd:], '\n'); nl >= 0 {
-				lineBodyStart = wordEnd + nl + 1
-			}
-		}
+		lineBodyStart := heredocBodyStart(command, wordEnd)
 		var s span
 		if r.Hdoc != nil {
 			// The span covers the body and the terminator line.
@@ -579,6 +574,11 @@ func stripHereDocs(command string, keepParamExp bool) string {
 					continue
 				}
 				skipTo(ps)
+				// A comment inside a kept substitution is data; its quote
+				// characters must not reach stripQuotedText.
+				for _, c := range shellCommentSpans(command[ps:pe]) {
+					spans = append(spans, span{ps + c[0], ps + c[1]})
+				}
 				pos, kept = pe, true
 			}
 			if kept {
@@ -636,6 +636,52 @@ func hereDocKeptParts(parts []syntax.WordPart, keepParamExp bool) []syntax.Node 
 		})
 	}
 	return kept
+}
+
+// heredocBodyStart returns the offset where the heredoc bodies of the logical
+// line that holds offset from begin, or -1 when no line break follows. A
+// backslash-newline continues the opening line, so redirections on its physical
+// lines share one body queue.
+func heredocBodyStart(command string, from int) int {
+	if from < 0 || from > len(command) {
+		return -1
+	}
+	for i := from; i < len(command); i++ {
+		if command[i] != '\n' {
+			continue
+		}
+		slashes := 0
+		for j := i - 1; j >= from && command[j] == '\\'; j-- {
+			slashes++
+		}
+		if slashes%2 == 1 {
+			continue
+		}
+		return i + 1
+	}
+	return -1
+}
+
+// shellCommentSpans returns the [start, end) offsets of the comments in a
+// fragment, found by the Bash parser so a "#" inside a word or quote is not
+// counted. A fragment that does not parse yields none and stays visible.
+func shellCommentSpans(fragment string) [][2]int {
+	file, err := syntax.NewParser(syntax.Variant(syntax.LangBash), syntax.KeepComments(true)).Parse(strings.NewReader(fragment), "")
+	if err != nil {
+		return nil
+	}
+	var out [][2]int
+	syntax.Walk(file, func(node syntax.Node) bool {
+		if c, ok := node.(*syntax.Comment); ok {
+			start := int(c.Hash.Offset())
+			end := start + 1 + len(c.Text)
+			if start >= 0 && end <= len(fragment) {
+				out = append(out, [2]int{start, end})
+			}
+		}
+		return true
+	})
+	return out
 }
 
 // emptyHereDocSpan locates the terminator line of a heredoc whose body is
@@ -715,17 +761,25 @@ func stripQuotedText(value string) string {
 	// in a plain '...' string a backslash is literal.
 	inANSI := false
 	prev := rune(0)
+	// beforeEscape is prev as it stood when the last backslash was read, so a
+	// line continuation can leave the preceding rune in place: a "$" and a
+	// quote split by backslash-newline still form an ANSI-C string opener.
+	beforeEscape := rune(0)
 	for _, r := range value {
 		cur := r
 		switch {
 		case escaped:
 			escaped = false
 			cur = 0
+			if r == '\n' && !inSingle {
+				cur = beforeEscape
+			}
 			if !inSingle && !inDouble {
 				b.WriteRune(r)
 			}
 		case r == '\\' && (!inSingle || inANSI):
 			escaped = true
+			beforeEscape = prev
 			if !inSingle && !inDouble {
 				b.WriteRune(r)
 			}
