@@ -16,6 +16,13 @@
 //   - A hint, never a credential: the endpoint reports the value about
 //     itself, so the hosted side may use it to fold inventory rows — never to
 //     authenticate, and never to destroy a superseded instance's history.
+//
+// A session Claude hosts has no hardware of its own: every Cowork task and
+// every Claude Code cloud session starts in a new VM, with a new installation
+// id, and one person leaves a row behind per session. HostedSessionKey gives
+// such a session the same kind of key from who runs it and what kind of
+// session it is, so the hosted side folds a person's earlier sessions of that
+// kind the way it folds a re-enrolled Mac.
 package deviceid
 
 import (
@@ -73,6 +80,33 @@ func Key(platformUUID, organizationID string) (string, error) {
 	}
 	mac := hmac.New(sha256.New, []byte(org))
 	mac.Write([]byte(uuid))
+	return "dk_" + base64.RawURLEncoding.EncodeToString(mac.Sum(nil)), nil
+}
+
+// hostedSessionDomain starts what HostedSessionKey signs. Key signs a bare
+// platform UUID, and a Claude account id is a UUID too, so without it a
+// session and a machine that held the same id would share a key.
+const hostedSessionDomain = "kontext/hosted-session/v1|"
+
+// HostedSessionKey derives the reconciliation key for the sessions of one
+// kind that Claude hosts for one person in one workspace. The surface is the
+// kind of session, as internal/pluginsession names it, so a person's Cowork
+// tasks and Claude Code cloud sessions keep a row each.
+//
+// It has the shape and the properties of Key: the organization id is the HMAC
+// key, so two workspaces cannot correlate one person's sessions. It adds
+// nothing to what the endpoint already reports, which is the account id
+// itself. It is a hint as well: the hosted side may fold rows on it and must
+// never authenticate with it.
+func HostedSessionKey(claudeAccountID, surface, organizationID string) (string, error) {
+	account := strings.ToLower(strings.TrimSpace(claudeAccountID))
+	kind := strings.TrimSpace(surface)
+	org := strings.TrimSpace(organizationID)
+	if account == "" || kind == "" || org == "" {
+		return "", errors.New("hosted session key requires a Claude account id, a surface and an organization id")
+	}
+	mac := hmac.New(sha256.New, []byte(org))
+	mac.Write([]byte(hostedSessionDomain + kind + "|" + account))
 	return "dk_" + base64.RawURLEncoding.EncodeToString(mac.Sum(nil)), nil
 }
 

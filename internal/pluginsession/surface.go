@@ -16,30 +16,20 @@ type Surface string
 
 const (
 	// SurfaceCoworkCloud is a Cowork task in Anthropic's cloud.
-	SurfaceCoworkCloud Surface = "cowork-cloud"
+	SurfaceCoworkCloud Surface = claudeenv.SurfaceCoworkCloud
 	// SurfaceCoworkLocalVM is Cowork's VM on the user's own machine, when
 	// Claude runs its loop inside that VM.
-	SurfaceCoworkLocalVM Surface = "cowork-local-vm"
+	SurfaceCoworkLocalVM Surface = claudeenv.SurfaceCoworkLocalVM
 	// SurfaceClaudeCodeCloud is a Claude Code session in Anthropic's cloud.
-	SurfaceClaudeCodeCloud Surface = "claude-code-cloud"
+	SurfaceClaudeCodeCloud Surface = claudeenv.SurfaceClaudeCodeCloud
 )
 
 // DetectSurface says which hosted session this is, or false when it is none.
 // Every hosted session is a Linux VM. On macOS and Windows the hooks run on
 // the user's machine, where the regular install covers them, so the plugin
-// stays out of the way there.
+// stays out of the way there. The daemon the hook starts asks claudeenv the
+// same question, so both always agree on the session they are in.
 func DetectSurface(getenv func(string) string, goos string) (Surface, bool) {
-	if goos != "linux" {
-		return "", false
-	}
-	switch getenv(claudeenv.Entrypoint) {
-	case claudeenv.EntrypointCoworkCloud:
-		return SurfaceCoworkCloud, true
-	case "local-agent", "local_agent":
-		return SurfaceCoworkLocalVM, true
-	}
-	if claudeenv.Cloud(getenv) {
-		return SurfaceClaudeCodeCloud, true
-	}
-	return "", false
+	name, ok := claudeenv.HostedSurface(getenv, goos)
+	return Surface(name), ok
 }

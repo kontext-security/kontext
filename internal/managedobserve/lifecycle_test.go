@@ -20,6 +20,7 @@ import (
 	"time"
 
 	"github.com/kontext-security/kontext/internal/agentinventory"
+	"github.com/kontext-security/kontext/internal/claudeenv"
 	"github.com/kontext-security/kontext/internal/diagnostic"
 	guardhookruntime "github.com/kontext-security/kontext/internal/guard/hookruntime"
 	"github.com/kontext-security/kontext/internal/hermetic"
@@ -688,6 +689,10 @@ func TestMain(m *testing.M) {
 			dirVars = append(dirVars, agent.ConfigEnv)
 		}
 	}
+	// Start every test on a machine, wherever the suite itself runs. Inside a
+	// session Claude hosts, these would name that session to every daemon and
+	// device key here; a test of a hosted session sets them itself.
+	dirVars = append(dirVars, claudeenv.Remote, claudeenv.Entrypoint, envClaudeAccount)
 	for _, name := range dirVars {
 		if err := os.Unsetenv(name); err != nil {
 			panic(err)

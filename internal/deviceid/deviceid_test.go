@@ -139,3 +139,95 @@ func TestHookInventoryKeySeparatesWorkspaces(t *testing.T) {
 		t.Fatal("key shared across workspaces or Macs")
 	}
 }
+
+const sessionAccount = "7c9e6679-7425-40de-944b-e07fc1f90ae7"
+
+// The expected values are fixed vectors, computed independently. If this test
+// fails after touching HostedSessionKey, the derivation changed: sessions on
+// the new build no longer replace the rows of sessions on the old one, and
+// each person's rows pile up in Inventory again. Do not update the vectors
+// without a plan for the rows already there.
+func TestHostedSessionKeyMatchesFixedVectors(t *testing.T) {
+	for _, tc := range []struct{ surface, org, want string }{
+		{"cowork-cloud", "org_acme", "dk_lfvaeyYg4NmmmgLUe75VE-qajetKw69G0gnob3IYQ70"},
+		{"claude-code-cloud", "org_acme", "dk_f0BohbHGuoYAsVghG22sLoXuc1jBHB194fWlggtsc1Y"},
+		{"cowork-cloud", "org_other", "dk_Xqe0PRfUNV5he2dP0Pb5wgwBs4fMHI2cvghhP8iFxOU"},
+	} {
+		key, err := HostedSessionKey(sessionAccount, tc.surface, tc.org)
+		if err != nil {
+			t.Fatalf("HostedSessionKey(%s, %s) error = %v", tc.surface, tc.org, err)
+		}
+		if key != tc.want {
+			t.Fatalf("HostedSessionKey(%s, %s) = %q, want pinned vector %q", tc.surface, tc.org, key, tc.want)
+		}
+	}
+}
+
+// One person's sessions of one kind share a key, however Claude spells the
+// account. Another person, another kind of session and another workspace
+// each get a key of their own.
+func TestHostedSessionKeyIsOnePerPersonSurfaceAndWorkspace(t *testing.T) {
+	key := func(account, surface, org string) string {
+		t.Helper()
+		k, err := HostedSessionKey(account, surface, org)
+		if err != nil {
+			t.Fatalf("HostedSessionKey(%q, %q, %q) error = %v", account, surface, org, err)
+		}
+		return k
+	}
+	base := key(sessionAccount, "cowork-cloud", "org_acme")
+	if again := key(" "+strings.ToUpper(sessionAccount)+" ", " cowork-cloud ", " org_acme "); again != base {
+		t.Fatalf("the same account, spelled in capitals with spaces, derived %q, want %q", again, base)
+	}
+	for name, other := range map[string]string{
+		"another person":    key("0f8fad5b-d9cb-469f-a165-70867728950e", "cowork-cloud", "org_acme"),
+		"another surface":   key(sessionAccount, "claude-code-cloud", "org_acme"),
+		"another workspace": key(sessionAccount, "cowork-cloud", "org_other"),
+	} {
+		if other == base {
+			t.Fatalf("%s derived the same key %q", name, base)
+		}
+	}
+}
+
+// A hosted session's key is never a machine's key, so a session cannot
+// remove a laptop's row nor a laptop a session's, whatever ids they hold.
+func TestHostedSessionKeyIsNeverAMachinesKey(t *testing.T) {
+	machine, err := Key(sessionAccount, "org_acme")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, surface := range []string{"cowork-cloud", "claude-code-cloud", "cowork-local-vm"} {
+		session, err := HostedSessionKey(sessionAccount, surface, "org_acme")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if session == machine {
+			t.Fatalf("a %s session and a machine with the same id share the key %q", surface, session)
+		}
+	}
+}
+
+func TestHostedSessionKeyRequiresEveryInput(t *testing.T) {
+	for name, in := range map[string][3]string{
+		"no account":      {" ", "cowork-cloud", "org_acme"},
+		"no surface":      {sessionAccount, "", "org_acme"},
+		"no organization": {sessionAccount, "cowork-cloud", " "},
+	} {
+		if key, err := HostedSessionKey(in[0], in[1], in[2]); err == nil {
+			t.Fatalf("%s: HostedSessionKey() = %q, want refusal", name, key)
+		}
+	}
+}
+
+// The hosted API stores both kinds of key in one column, so they have one
+// shape.
+func TestHostedSessionKeyShape(t *testing.T) {
+	key, err := HostedSessionKey(sessionAccount, "cowork-cloud", "org_acme")
+	if err != nil {
+		t.Fatalf("HostedSessionKey() error = %v", err)
+	}
+	if !strings.HasPrefix(key, "dk_") || len(key) != len("dk_")+43 {
+		t.Fatalf("HostedSessionKey() = %q, want dk_ and 43 characters, as Key() gives", key)
+	}
+}
