@@ -425,3 +425,286 @@ func TestNormalizeDirectProviderAPIDatabricks(t *testing.T) {
 		}
 	}
 }
+
+func TestStripHereDocsIgnoresHereStrings(t *testing.T) {
+	tests := []struct {
+		name    string
+		command string
+		want    string
+	}{
+		{"bare word", "read -r x <<<word\nafter", "read -r x <<<word\nafter"},
+		{"double quoted", "read -r x <<<\"hello\"\nafter", "read -r x <<<\"hello\"\nafter"},
+		{"spaced single quoted", "read -r x <<< 'hello'\nafter", "read -r x <<< 'hello'\nafter"},
+		{"variable", "read -r x <<<$VAR\nafter", "read -r x <<<$VAR\nafter"},
+		{"four angle brackets", "read -r x <<<<word\nafter", "read -r x <<<<word\nafter"},
+		{"single quoted heredoc inside here-string", "read -r x <<< '<<EOF'\nafter", "read -r x <<< '<<EOF'\nafter"},
+		{"double quoted heredoc inside here-string", "read -r x <<<\"text <<EOF\"\nafter", "read -r x <<<\"text <<EOF\"\nafter"},
+		{"escaped quote inside here-string", "read -r x <<<\"a \\\" <<EOF\"\nafter", "read -r x <<<\"a \\\" <<EOF\"\nafter"},
+		{"quoted heredoc in echo", "echo \"<<EOF\"\nafter", "echo \"<<EOF\"\nafter"},
+		{"here-string with quoted heredoc then real heredoc", "cmd <<<\"foo <<BAR\" <<EOF\nbody\nEOF\nafter", "cmd <<<\"foo <<BAR\" <<EOF\nafter"},
+		{"here-string then heredoc", "cmd <<<\"foo\" <<EOF\nbody\nEOF\nafter", "cmd <<<\"foo\" <<EOF\nafter"},
+		{"heredoc", "cat <<EOF\nbody\nEOF\nafter", "cat <<EOF\nafter"},
+		{"quoted heredoc", "cat <<'EOF'\nbody\nEOF\nafter", "cat <<'EOF'\nafter"},
+		{"double quoted heredoc", "cat <<\"EOF\"\nbody\nEOF\nafter", "cat <<\"EOF\"\nafter"},
+		{"tab-stripping heredoc", "cat <<-EOF\nbody\nEOF\nafter", "cat <<-EOF\nafter"},
+		{"heredoc inside quoted command substitution", "message=\"$(cat <<'EOF'\nexample <<NEVER\nEOF\n)\"\nrailway volume delete production", "message=\"$(cat <<'EOF'\n)\"\nrailway volume delete production"},
+		{"quoted heredoc inside command substitution", "echo \"$(echo '<<EOF')\"\nafter", "echo \"$(echo '<<EOF')\"\nafter"},
+		{"commented heredoc at word boundary", "echo hi # <<EOF\nafter", "echo hi # <<EOF\nafter"},
+		{"escaped space before hash is not a comment", ": a\\ #b <<'EOF'\nbody\nEOF\nafter", ": a\\ #b <<'EOF'\nafter"},
+		{"quoted argument spanning lines before heredoc", ": \"first\nsecond\" <<'EOF'\nbody\nEOF\nafter", ": \"first\nsecond\" <<'EOF'\nafter"},
+		{"heredoc marker inside multi-line double quote", "echo \"first\nsecond <<'EOF'\"\nafter", "echo \"first\nsecond <<'EOF'\"\nafter"},
+		{"heredoc marker inside multi-line single quote", "echo 'first\nsecond <<EOF'\nafter", "echo 'first\nsecond <<EOF'\nafter"},
+		{"heredoc marker inside multi-line ANSI-C quote", "echo $'first\nsecond <<EOF'\nafter", "echo $'first\nsecond <<EOF'\nafter"},
+		{"ANSI-C escaped apostrophe before heredoc", ": $'can\\'t' <<'EOF'\nexample <<NEVER\nEOF\nafter", ": $'can\\'t' <<'EOF'\nafter"},
+		{"ANSI-C escaped backslash closes quote", ": $'x\\\\' <<'EOF'\nbody\nEOF\nafter", ": $'x\\\\' <<'EOF'\nafter"},
+		{"backtick substitution inside double quotes", "x=\"`cat <<'EOF'`\"\nexample <<NEVER\nEOF\nafter", "x=\"`cat <<'EOF'`\"\nafter"},
+		{"escaped backtick inside double quotes is data", "x=\"\\`<<'EOF'\\`\"\nafter", "x=\"\\`<<'EOF'\\`\"\nafter"},
+		{"bare backtick substitution", "`echo <<'EOF'`\nbody\nEOF\nafter", "`echo <<'EOF'`\nafter"},
+		{"arithmetic command left shift", "(( flags = 1 << 2 ))\nafter", "(( flags = 1 << 2 ))\nafter"},
+		{"arithmetic expansion left shift", "echo $(( 1 << 3 ))\nafter", "echo $(( 1 << 3 ))\nafter"},
+		{"substitution-shaped delimiter fails closed", ": <<$(marker)\nbody\n$(marker)\nafter", ": <<$(marker)\nbody\n$(marker)\nafter"},
+		{"parse error after quoted heredoc fails closed", "echo \"<<EOF\"\nrailway volume delete production\nEOF\n(", "echo \"<<EOF\"\nrailway volume delete production\nEOF\n("},
+		{"hash after quoted substitution is not a comment", ": \"$(true)\"#b <<'EOF'\nbody\nEOF\nafter", ": \"$(true)\"#b <<'EOF'\nafter"},
+		{"empty heredoc", "cat <<'EOF'\nEOF\nafter", "cat <<'EOF'\nafter"},
+		{"empty tab-indented heredoc", "cat <<-EOF\n\tEOF\nafter", "cat <<-EOF\nafter"},
+		{"empty CRLF heredoc", "cat <<'EOF'\r\nEOF\r\nafter", "cat <<'EOF'\r\nafter"},
+		{"empty then non-empty heredocs on one line", "cat <<A; cat <<B\nA\nbodyB\nB\nafter", "cat <<A; cat <<B\nafter"},
+		{"non-empty then empty heredocs on one line", "cat <<A; cat <<B\nbodyA\nA\nB\nafter", "cat <<A; cat <<B\nafter"},
+		{"two empty heredocs on one line", "cat <<A; cat <<B\nA\nB\nafter", "cat <<A; cat <<B\nafter"},
+		{"escaped empty heredoc delimiter", "cat <<\\EOF\nEOF\nafter", "cat <<\\EOF\nafter"},
+		{"heredoc before trailing parse error", ": <<'EOF'\n'\nEOF\nafter\n(", ": <<'EOF'\nafter\n("},
+		{"empty heredoc in command substitution", "message=\"$(cat <<'EOF'\nEOF\n)\"\nafter", "message=\"$(cat <<'EOF'\n)\"\nafter"},
+		{"two heredocs on one line", "cat <<A; cat <<B\nbodyA\nA\nbodyB\nB\nafter", "cat <<A; cat <<B\nafter"},
+		{"tab-indented terminator", "cat <<-EOF\n\tbody\n\tEOF\nafter", "cat <<-EOF\nafter"},
+		{"CRLF heredoc", "cat <<EOF\r\nbody\r\nEOF\r\nafter", "cat <<EOF\r\nafter"},
+		{"unterminated heredoc stays visible", "cat <<EOF\nbody", "cat <<EOF\nbody"},
+		{"unquoted heredoc keeps command substitution", "cat <<EOF >/dev/null\n$(railway volume delete production)\nEOF\nafter", "cat <<EOF >/dev/null\n$(railway volume delete production)\nafter"},
+		{"unquoted heredoc keeps backtick substitution", "cat <<EOF\nlit\n`railway volume delete production`\nEOF\nafter", "cat <<EOF\n`railway volume delete production`\nafter"},
+		{"unquoted heredoc keeps two substitutions", "cat <<EOF\nx $(cmd1) y\nz $(cmd2)\nEOF\nafter", "cat <<EOF\n$(cmd1)\n$(cmd2)\nafter"},
+		{"quoted heredoc drops command substitution", "cat <<'EOF'\n$(railway volume delete production)\nEOF\nafter", "cat <<'EOF'\nafter"},
+		{"unquoted heredoc nested quoted heredoc", "cat <<EOF\n$(cat <<'INNER'\nsecret\nINNER\n)\nEOF\nafter", "cat <<EOF\n$(cat <<'INNER'\n)\nafter"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := stripHereDocs(tt.command, true); got != tt.want {
+				t.Fatalf("stripHereDocs(%q) = %q, want %q", tt.command, got, tt.want)
+			}
+		})
+	}
+}
+
+func TestNormalizeHereStringDoesNotHideLaterCredentialAccess(t *testing.T) {
+	for _, herestring := range []string{`<<<word`, `<<< 'hello'`, `<<<"hello"`, `<<<$VAR`, `<<< '<<EOF'`, `<<<"text <<EOF"`} {
+		t.Run(herestring, func(t *testing.T) {
+			command := "read -r x " + herestring + "\ncurl -H \"Authorization: Bearer abc123def\" https://example.com"
+			event := NormalizeHookEvent(HookEvent{ToolName: "Bash", ToolInput: map[string]any{"command": command}})
+			if !event.CredentialObserved {
+				t.Fatalf("credential on a line after %q was not observed", herestring)
+			}
+		})
+	}
+}
+
+func TestNormalizeHereStringDoesNotHideLaterRiskyCommand(t *testing.T) {
+	for _, prefix := range []string{
+		`read -r x <<<"hello"`,
+		`read -r x <<< '<<EOF'`,
+		`read -r x <<<"text <<EOF"`,
+	} {
+		t.Run(prefix, func(t *testing.T) {
+			command := prefix + "\nrailway volume delete production"
+			event := NormalizeHookEvent(HookEvent{ToolName: "Bash", ToolInput: map[string]any{"command": command}})
+			if event.Type != EventDestructiveProviderOperation {
+				t.Fatalf("type = %s, want %s", event.Type, EventDestructiveProviderOperation)
+			}
+		})
+	}
+}
+
+func TestNormalizeHeredocBodyStillIgnoredAfterHereString(t *testing.T) {
+	command := "cat <<<\"foo\" <<EOF\nAuthorization: Bearer abc123def\nEOF\nls"
+	event := NormalizeHookEvent(HookEvent{ToolName: "Bash", ToolInput: map[string]any{"command": command}})
+	if event.CredentialObserved {
+		t.Fatal("credential-looking heredoc body should still be ignored")
+	}
+}
+
+func TestNormalizeHeredocInsideQuotedCommandSubstitutionKeepsFollowingRisk(t *testing.T) {
+	command := "message=\"$(cat <<'EOF'\nexample <<NEVER\nEOF\n)\"\nrailway volume delete production"
+	event := NormalizeHookEvent(HookEvent{ToolName: "Bash", ToolInput: map[string]any{"command": command}})
+	if event.Type != EventDestructiveProviderOperation {
+		t.Fatalf("type = %s, want %s", event.Type, EventDestructiveProviderOperation)
+	}
+}
+
+func TestNormalizeEscapedSpaceBeforeHashStillStripsHeredocBody(t *testing.T) {
+	command := ": a\\ #b <<'EOF'\nrailway volume delete production\nEOF"
+	event := NormalizeHookEvent(HookEvent{ToolName: "Bash", ToolInput: map[string]any{"command": command}})
+	if event.Type == EventDestructiveProviderOperation {
+		t.Fatalf("heredoc body after escaped-space # word should be ignored, got %s", event.Type)
+	}
+}
+
+func TestNormalizeAnsiCEscapedApostropheKeepsFollowingRisk(t *testing.T) {
+	command := ": $'can\\'t' <<'EOF'\nexample <<NEVER\nEOF\nrailway volume delete production"
+	event := NormalizeHookEvent(HookEvent{ToolName: "Bash", ToolInput: map[string]any{"command": command}})
+	if event.Type != EventDestructiveProviderOperation {
+		t.Fatalf("type = %s, want %s", event.Type, EventDestructiveProviderOperation)
+	}
+}
+
+func TestNormalizeMultiLineQuoteBeforeHeredocStripsBody(t *testing.T) {
+	command := ": \"first\nsecond\" <<'EOF'\ndelete production database\nEOF"
+	event := NormalizeHookEvent(HookEvent{ToolName: "Bash", ToolInput: map[string]any{"command": command}})
+	if event.Type == EventDestructiveProviderOperation {
+		t.Fatalf("heredoc body after multi-line quoted argument should be ignored, got %s", event.Type)
+	}
+}
+
+func TestNormalizeArithmeticShiftKeepsFollowingRisk(t *testing.T) {
+	command := "(( flags = 1 << 2 ))\nrailway volume delete production"
+	event := NormalizeHookEvent(HookEvent{ToolName: "Bash", ToolInput: map[string]any{"command": command}})
+	if event.Type != EventDestructiveProviderOperation {
+		t.Fatalf("type = %s, want %s", event.Type, EventDestructiveProviderOperation)
+	}
+}
+
+func TestNormalizeSubstitutionShapedDelimiterKeepsFollowingRisk(t *testing.T) {
+	command := ": <<$(marker)\nbody\n$(marker)\nrailway volume delete production"
+	event := NormalizeHookEvent(HookEvent{ToolName: "Bash", ToolInput: map[string]any{"command": command}})
+	if event.Type != EventDestructiveProviderOperation {
+		t.Fatalf("type = %s, want %s", event.Type, EventDestructiveProviderOperation)
+	}
+}
+
+func TestNormalizeHashAfterQuotedSubstitutionStripsHeredocBody(t *testing.T) {
+	command := ": \"$(true)\"#b <<'EOF'\ndelete production database\nEOF"
+	event := NormalizeHookEvent(HookEvent{ToolName: "Bash", ToolInput: map[string]any{"command": command}})
+	if event.Type == EventDestructiveProviderOperation {
+		t.Fatalf("heredoc body after quoted-substitution word should be ignored, got %s", event.Type)
+	}
+}
+
+func TestNormalizeHeredocBeforeSyntaxErrorKeepsFollowingRisk(t *testing.T) {
+	command := ": <<'EOF'\n'\nEOF\nrailway volume delete production\n("
+	event := NormalizeHookEvent(HookEvent{ToolName: "Bash", ToolInput: map[string]any{"command": command}})
+	if event.Type != EventDestructiveProviderOperation {
+		t.Fatalf("event type = %q, want %q", event.Type, EventDestructiveProviderOperation)
+	}
+}
+
+func TestNormalizeEmptyHeredocQuotedDelimiterKeepsFollowingRisk(t *testing.T) {
+	command := ": <<'a\"b'\na\"b\nrailway volume delete production"
+	event := NormalizeHookEvent(HookEvent{ToolName: "Bash", ToolInput: map[string]any{"command": command}})
+	if event.Type != EventDestructiveProviderOperation {
+		t.Fatalf("event type = %q, want %q", event.Type, EventDestructiveProviderOperation)
+	}
+}
+
+func TestNormalizeUnquotedHeredocCmdSubstKeepsRisk(t *testing.T) {
+	assertHeredocDestructive(t, "cat <<EOF >/dev/null\n$(railway volume delete production)\nEOF", true)
+}
+
+func TestNormalizeUnquotedHeredocBacktickKeepsRisk(t *testing.T) {
+	assertHeredocDestructive(t, "cat <<EOF\n`railway volume delete production`\nEOF", true)
+}
+
+func TestNormalizeQuotedHeredocCmdSubstStillIgnored(t *testing.T) {
+	assertHeredocDestructive(t, "cat <<'EOF' >/dev/null\n$(railway volume delete production)\nEOF", false)
+}
+
+func TestNormalizeHeredocSingleQuoteBackslashIsLiteral(t *testing.T) {
+	assertHeredocDestructive(t, "cat <<EOF\n$(: '\\')\nEOF\nrailway volume delete production", true)
+}
+
+func TestNormalizeHeredocParamDefaultIsData(t *testing.T) {
+	assertHeredocDestructive(t, "cat <<EOF\n${message:-delete production database}\nEOF", false)
+}
+
+func TestNormalizeHeredocParamDefaultKeepsExecutableSubstitution(t *testing.T) {
+	assertHeredocDestructive(t, "cat <<EOF\n${message:-$(railway volume delete production)}\nEOF", true)
+	assertHeredocDestructive(t, "cat <<EOF\n${message:-`railway volume delete production`}\nEOF", true)
+}
+
+func TestNormalizeUnquotedHeredocKeepsCredentialReference(t *testing.T) {
+	for _, command := range []string{
+		"cat <<EOF\n$AWS_SECRET_ACCESS_KEY\nEOF",
+		"cat <<EOF\n${AWS_SECRET_ACCESS_KEY}\nEOF",
+	} {
+		event := NormalizeHookEvent(HookEvent{ToolName: "Bash", ToolInput: map[string]any{"command": command}})
+		if !event.CredentialObserved {
+			t.Errorf("command %q: credential reference not observed", command)
+		}
+	}
+}
+
+func TestStripHereDocsWithoutParamExp(t *testing.T) {
+	tests := []struct{ name, command, want string }{
+		{"default text dropped", "cat <<EOF\n${m:-delete production}\nEOF\nafter", "cat <<EOF\nafter"},
+		{"nested substitution kept", "cat <<EOF\n${m:-$(cmd)}\nEOF\nafter", "cat <<EOF\n$(cmd)\nafter"},
+		{"arithmetic kept", "cat <<EOF\n$((1+2))\nEOF\nafter", "cat <<EOF\n$((1+2))\nafter"},
+		{"plain parameter dropped", "cat <<EOF\n$AWS_SECRET_ACCESS_KEY\nEOF\nafter", "cat <<EOF\nafter"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := stripHereDocs(tt.command, false); got != tt.want {
+				t.Fatalf("stripHereDocs(%q, false) = %q, want %q", tt.command, got, tt.want)
+			}
+		})
+	}
+}
+
+func TestStripQuotedTextBackslashInQuotes(t *testing.T) {
+	tests := []struct{ name, in, want string }{
+		{"single quote backslash literal", `a '\' b`, "a     b"},
+		{"ANSI-C escaped quote", `a $'x\'y' b`, "a $     b"},
+		{"double quote escaped quote", `a "x\"y" b`, "a      b"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := stripQuotedText(tt.in); got != tt.want {
+				t.Fatalf("stripQuotedText(%q) = %q, want %q", tt.in, got, tt.want)
+			}
+		})
+	}
+}
+
+func assertHeredocDestructive(t *testing.T, command string, want bool) {
+	t.Helper()
+	event := NormalizeHookEvent(HookEvent{ToolName: "Bash", ToolInput: map[string]any{"command": command}})
+	if got := event.Type == EventDestructiveProviderOperation; got != want {
+		t.Fatalf("command %q: destructive = %v (type %s), want %v", command, got, event.Type, want)
+	}
+}
+
+func TestNormalizeHeredocSubstitutionCommentIsNotCommandText(t *testing.T) {
+	// An apostrophe in a comment inside a retained substitution is not a quote.
+	assertHeredocDestructive(t, "cat <<EOF\n$(true # it's fine\n)\nEOF\nrailway volume delete production", true)
+	assertHeredocDestructive(t, "cat <<EOF\n`true # it's fine\n`\nEOF\nrailway volume delete production", true)
+	// Comment text is data, not a command.
+	assertHeredocDestructive(t, "cat <<EOF\n$(true # delete production database\n)\nEOF", false)
+	// A real command after the comment stays visible.
+	assertHeredocDestructive(t, "cat <<EOF\n$(true # note\nrailway volume delete production\n)\nEOF", true)
+}
+
+func TestNormalizeEmptyHeredocAfterContinuedOpeningLine(t *testing.T) {
+	assertHeredocDestructive(t, "cat <<A \\\n<<'a\"b'\nbody\nA\na\"b\nrailway volume delete production", true)
+	assertHeredocDestructive(t, "cat <<'a\"b' \\\n<<A\na\"b\nbody\nA\nrailway volume delete production", true)
+	// Bodies of the continued heredocs are still stripped.
+	assertHeredocDestructive(t, "cat <<A \\\n<<B\ndelete production database\nA\nrm\nB", false)
+}
+
+func TestStripQuotedTextAnsiPrefixAcrossLineContinuation(t *testing.T) {
+	assertHeredocDestructive(t, ": $\\\n'can\\'t'\nrailway volume delete production", true)
+	tests := []struct{ name, in, want string }{
+		{"continuation keeps ANSI-C prefix", "$\\\n'a\\'b' x", "$\\\n     x"},
+		{"continuation before plain quote", "a\\\n'b\\' x", "a\\\n     x"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := stripQuotedText(tt.in); got != tt.want {
+				t.Fatalf("stripQuotedText(%q) = %q, want %q", tt.in, got, tt.want)
+			}
+		})
+	}
+}

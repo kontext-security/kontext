@@ -5,6 +5,7 @@ import (
 	"mvdan.cc/sh/v3/syntax"
 	"path/filepath"
 	"regexp"
+	"sort"
 	"strings"
 	"unicode/utf8"
 
@@ -13,7 +14,7 @@ import (
 
 // credentialReference is a classification signal, not a redactor: it matches
 // the shapes redaction removes, so it must only ever run on raw command text.
-var credentialReference = regexp.MustCompile(`(?i)(authorization\s*:|bearer\s+[a-z0-9._~+/=-]+|api[_-]?key\s*[=:]|secret\s*[=:]|token\s*[=:]|\$[A-Z0-9_]*(TOKEN|SECRET|API_KEY|ACCESS_KEY)[A-Z0-9_]*)`)
+var credentialReference = regexp.MustCompile(`(?i)(authorization\s*:|bearer\s+[a-z0-9._~+/=-]+|api[_-]?key\s*[=:]|secret\s*[=:]|token\s*[=:]|\$\{?[A-Z0-9_]*(TOKEN|SECRET|API_KEY|ACCESS_KEY)[A-Z0-9_]*)`)
 var destructiveWord = regexp.MustCompile(`(?i)\b(delete|destroy|drop|truncate|wipe)\b`)
 var resourceWord = regexp.MustCompile(`(?i)\b(database|volume|backup|bucket|project|repo|repository|branch|deployment|namespace|secret)\b`)
 
@@ -488,46 +489,267 @@ func observesCredential(command string, eventType EventType) bool {
 	if eventType == EventCredentialAccess {
 		return true
 	}
-	return credentialReference.MatchString(stripHereDocs(command))
+	return credentialReference.MatchString(stripHereDocs(command, true))
 }
 
 func commandRiskText(command string) string {
-	withoutDocs := stripHereDocs(command)
+	withoutDocs := stripHereDocs(command, false)
 	return stripQuotedText(withoutDocs)
 }
 
-func stripHereDocs(command string) string {
-	lines := strings.Split(command, "\n")
-	out := make([]string, 0, len(lines))
-	for i := 0; i < len(lines); i++ {
-		line := lines[i]
-		out = append(out, line)
-		marker := heredocMarker(line)
-		if marker == "" {
-			continue
-		}
-		for i+1 < len(lines) {
-			i++
-			if strings.TrimSpace(lines[i]) == marker {
-				break
+// stripHereDocs removes heredoc bodies and their terminator lines, keeping the
+// opening line and everything after the terminator. It asks the Bash parser for
+// the exact heredoc spans so arithmetic "<<", here-strings, quoted or
+// substituted text and comments are never mistaken for heredoc openers. Spans
+// are collected from every statement the parser completes, so a later syntax
+// error cannot discard heredocs that were already parsed safely; the unparsed
+// tail adds no span and therefore stays visible to the risk scan. Unquoted
+// heredoc bodies keep their expansions: every one when keepParamExp is set (so
+// credential references stay visible), otherwise only the executable ones
+// (command and arithmetic substitutions), because a parameter default such as
+// ${x:-text} is data, not a command.
+func stripHereDocs(command string, keepParamExp bool) string {
+	var redirects []*syntax.Redirect
+	_ = syntax.NewParser(syntax.Variant(syntax.LangBash)).Stmts(strings.NewReader(command), func(stmt *syntax.Stmt) bool {
+		syntax.Walk(stmt, func(node syntax.Node) bool {
+			if r, ok := node.(*syntax.Redirect); ok && (r.Op == syntax.Hdoc || r.Op == syntax.DashHdoc) && r.Word != nil {
+				redirects = append(redirects, r)
 			}
+			return true
+		})
+		return true
+	})
+	// Bodies follow the opening line in the source order of their "<<" words.
+	sort.Slice(redirects, func(i, j int) bool { return redirects[i].Word.Pos().Offset() < redirects[j].Word.Pos().Offset() })
+
+	type span struct{ start, end int }
+	var spans []span
+	lineNext := make(map[int]int)
+	for _, r := range redirects {
+		wordEnd := int(r.Word.End().Offset())
+		lineBodyStart := heredocBodyStart(command, wordEnd)
+		var s span
+		if r.Hdoc != nil {
+			// The span covers the body and the terminator line.
+			s = span{int(r.Hdoc.Pos().Offset()), int(r.Hdoc.End().Offset())}
+			if s.start < 0 || s.start >= s.end || s.end > len(command) {
+				continue
+			}
+			if strings.HasPrefix(command[s.end:], "\n") {
+				s.end++
+			}
+			if lineBodyStart >= 0 {
+				cur := max(lineBodyStart, lineNext[lineBodyStart])
+				if s.start == cur {
+					lineNext[lineBodyStart] = s.end
+				}
+			}
+			// An unquoted heredoc body is expanded by the shell, so command
+			// substitutions inside it run. Keep those parts visible and strip
+			// only the literal text around them and the terminator line.
+			pos := s.start
+			kept := false
+			// skipTo removes [pos, to) but keeps the first line break after a
+			// kept part so adjacent substitutions stay on separate lines.
+			skipTo := func(to int) {
+				from := pos
+				if kept {
+					if i := strings.IndexByte(command[pos:to], '\n'); i >= 0 {
+						to2 := pos + i
+						if to2 > from {
+							spans = append(spans, span{from, to2})
+						}
+						pos = to2 + 1
+						from = pos
+					}
+				}
+				if to > from {
+					spans = append(spans, span{from, to})
+				}
+				pos = to
+			}
+			for _, part := range hereDocKeptParts(r.Hdoc.Parts, keepParamExp) {
+				ps, pe := int(part.Pos().Offset()), int(part.End().Offset())
+				if ps < pos || ps >= pe || pe > s.end {
+					continue
+				}
+				skipTo(ps)
+				// A comment inside a kept substitution is data; its quote
+				// characters must not reach stripQuotedText.
+				for _, c := range shellCommentSpans(command[ps:pe]) {
+					spans = append(spans, span{ps + c[0], ps + c[1]})
+				}
+				pos, kept = pe, true
+			}
+			if kept {
+				skipTo(s.end)
+				continue
+			}
+		} else {
+			if lineBodyStart < 0 {
+				continue
+			}
+			start := max(lineBodyStart, lineNext[lineBodyStart])
+			var ok bool
+			if s, ok = emptyHereDocSpan(command, r, start); !ok {
+				continue
+			}
+			lineNext[lineBodyStart] = s.end
 		}
+		spans = append(spans, s)
 	}
-	return strings.Join(out, "\n")
+	sort.Slice(spans, func(i, j int) bool { return spans[i].start < spans[j].start })
+	var b strings.Builder
+	pos := 0
+	for _, s := range spans {
+		if s.start < pos {
+			continue // nested inside an earlier heredoc
+		}
+		b.WriteString(command[pos:s.start])
+		pos = s.end
+	}
+	b.WriteString(command[pos:])
+	return b.String()
 }
 
-func heredocMarker(line string) string {
-	idx := strings.Index(line, "<<")
-	if idx < 0 {
-		return ""
+// hereDocKeptParts returns the outermost expansions of an unquoted heredoc body
+// that must stay visible. With keepParamExp every non-literal part is kept.
+// Otherwise it descends through parameter expansions and keeps only command and
+// arithmetic substitutions, so ${x:-$(cmd)} keeps $(cmd) but not literal text.
+func hereDocKeptParts(parts []syntax.WordPart, keepParamExp bool) []syntax.Node {
+	var kept []syntax.Node
+	for _, part := range parts {
+		if _, lit := part.(*syntax.Lit); lit {
+			continue
+		}
+		if keepParamExp {
+			kept = append(kept, part)
+			continue
+		}
+		syntax.Walk(part, func(node syntax.Node) bool {
+			switch node.(type) {
+			case *syntax.CmdSubst, *syntax.ArithmExp:
+				kept = append(kept, node)
+				return false
+			}
+			return true
+		})
 	}
-	marker := strings.TrimSpace(line[idx+2:])
-	marker = strings.TrimPrefix(marker, "-")
-	marker = strings.Trim(marker, `"'`)
-	if marker == "" || strings.ContainsAny(marker, " \t") {
-		return ""
+	return kept
+}
+
+// heredocBodyStart returns the offset where the heredoc bodies of the logical
+// line that holds offset from begin, or -1 when no line break follows. A
+// backslash-newline continues the opening line, so redirections on its physical
+// lines share one body queue.
+func heredocBodyStart(command string, from int) int {
+	if from < 0 || from > len(command) {
+		return -1
 	}
-	return marker
+	for i := from; i < len(command); i++ {
+		if command[i] != '\n' {
+			continue
+		}
+		slashes := 0
+		for j := i - 1; j >= from && command[j] == '\\'; j-- {
+			slashes++
+		}
+		if slashes%2 == 1 {
+			continue
+		}
+		return i + 1
+	}
+	return -1
+}
+
+// shellCommentSpans returns the [start, end) offsets of the comments in a
+// fragment, found by the Bash parser so a "#" inside a word or quote is not
+// counted. A fragment that does not parse yields none and stays visible.
+func shellCommentSpans(fragment string) [][2]int {
+	file, err := syntax.NewParser(syntax.Variant(syntax.LangBash), syntax.KeepComments(true)).Parse(strings.NewReader(fragment), "")
+	if err != nil {
+		return nil
+	}
+	var out [][2]int
+	syntax.Walk(file, func(node syntax.Node) bool {
+		if c, ok := node.(*syntax.Comment); ok {
+			start := int(c.Hash.Offset())
+			end := start + 1 + len(c.Text)
+			if start >= 0 && end <= len(fragment) {
+				out = append(out, [2]int{start, end})
+			}
+		}
+		return true
+	})
+	return out
+}
+
+// emptyHereDocSpan locates the terminator line of a heredoc whose body is
+// empty. It reports false when the delimiter is not statically known or the
+// terminator line is absent, so the text stays visible.
+func emptyHereDocSpan(command string, r *syntax.Redirect, start int) (struct{ start, end int }, bool) {
+	none := struct{ start, end int }{}
+	if start < 0 || start >= len(command) {
+		return none, false
+	}
+	delim, ok := hereDocDelimiter(r.Word)
+	if !ok {
+		return none, false
+	}
+	end := len(command)
+	if i := strings.IndexByte(command[start:], '\n'); i >= 0 {
+		end = start + i + 1
+	}
+	line := strings.TrimSuffix(strings.TrimSuffix(command[start:end], "\n"), "\r")
+	if r.Op == syntax.DashHdoc {
+		line = strings.TrimLeft(line, "\t")
+	}
+	if line != delim {
+		return none, false
+	}
+	return struct{ start, end int }{start, end}, true
+}
+
+// hereDocDelimiter returns the delimiter text the shell compares terminator
+// lines against: quotes removed and backslash escapes resolved.
+func hereDocDelimiter(word *syntax.Word) (string, bool) {
+	if word == nil {
+		return "", false
+	}
+	var b strings.Builder
+	var add func(parts []syntax.WordPart, inDouble bool) bool
+	add = func(parts []syntax.WordPart, inDouble bool) bool {
+		for _, part := range parts {
+			switch p := part.(type) {
+			case *syntax.Lit:
+				for i := 0; i < len(p.Value); i++ {
+					if p.Value[i] == '\\' && i+1 < len(p.Value) {
+						next := p.Value[i+1]
+						if !inDouble || next == '$' || next == '`' || next == '"' || next == '\\' || next == '\n' {
+							i++
+						}
+					}
+					b.WriteByte(p.Value[i])
+				}
+			case *syntax.SglQuoted:
+				if p.Dollar {
+					return false
+				}
+				b.WriteString(p.Value)
+			case *syntax.DblQuoted:
+				if !add(p.Parts, true) {
+					return false
+				}
+			default:
+				return false
+			}
+		}
+		return true
+	}
+	if !add(word.Parts, false) {
+		return "", false
+	}
+	return b.String(), true
 }
 
 func stripQuotedText(value string) string {
@@ -535,19 +757,34 @@ func stripQuotedText(value string) string {
 	inSingle := false
 	inDouble := false
 	escaped := false
+	// inANSI marks a $'...' string, where a backslash does escape the quote;
+	// in a plain '...' string a backslash is literal.
+	inANSI := false
+	prev := rune(0)
+	// beforeEscape is prev as it stood when the last backslash was read, so a
+	// line continuation can leave the preceding rune in place: a "$" and a
+	// quote split by backslash-newline still form an ANSI-C string opener.
+	beforeEscape := rune(0)
 	for _, r := range value {
+		cur := r
 		switch {
 		case escaped:
 			escaped = false
+			cur = 0
+			if r == '\n' && !inSingle {
+				cur = beforeEscape
+			}
 			if !inSingle && !inDouble {
 				b.WriteRune(r)
 			}
-		case r == '\\':
+		case r == '\\' && (!inSingle || inANSI):
 			escaped = true
+			beforeEscape = prev
 			if !inSingle && !inDouble {
 				b.WriteRune(r)
 			}
 		case r == '\'' && !inDouble:
+			inANSI = !inSingle && prev == '$'
 			inSingle = !inSingle
 			b.WriteRune(' ')
 		case r == '"' && !inSingle:
@@ -562,6 +799,7 @@ func stripQuotedText(value string) string {
 		default:
 			b.WriteRune(r)
 		}
+		prev = cur
 	}
 	return b.String()
 }
