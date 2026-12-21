@@ -104,6 +104,8 @@ type Event struct {
 	IsInterrupt          *bool
 	UserRequest          string
 	AvailableToolSchemas any
+	// ChildSessionID records the provider's delegation target on a tool outcome.
+	ChildSessionID string
 	// Model is the model the agent's hook input names for the event, where
 	// it names one (Codex does).
 	Model string
