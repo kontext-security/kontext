@@ -10,7 +10,7 @@ function invoke(payload) {
     try {
       const data = JSON.stringify(payload)
       const child = execFile(binary, ["hook", "--agent", "opencode", payload.event],
-        { timeout: 15000, maxBuffer: 1024 * 1024 }, (err, stdout) => {
+        { timeout: 20000, maxBuffer: 1024 * 1024 }, (err, stdout) => {
           if (err) return resolve()
           try { resolve(JSON.parse(stdout)) } catch { resolve() }
         })
@@ -47,7 +47,11 @@ export const Kontext = async ({ directory }) => {
   return {
     config: async config => {
       // Retain names only. MCP configuration can include credentials.
-      servers = Object.keys(config.mcp ?? {}).filter(key => config.mcp[key]?.enabled !== false)
+      // OpenCode sanitizes each name before joining it to the tool. Keep
+      // collisions so call() can reject ambiguous prefixes.
+      servers = Object.keys(config.mcp ?? {})
+        .filter(key => config.mcp[key]?.enabled !== false)
+        .map(key => key.replace(/[^a-zA-Z0-9_-]/g, "_"))
     },
     "chat.message": async ({ sessionID, model }, { message, parts }) => {
       const id = model?.modelID ?? message?.model?.modelID

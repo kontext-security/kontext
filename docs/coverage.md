@@ -40,10 +40,22 @@ outcome even when the tool fails and the after callback never runs.
 An interrupted client may exit before delivering its last event.
 
 The Cedar agent ID is `anomaly-opencode`, independent of the model. The adapter
-normalizes native tools such as `bash` and `read` and identifies MCP servers
-using unique configured name prefixes. Ambiguous names retain the native tool
-name. Server URLs, token usage and model cost attribution are outside this
-adapter. Each native session has its own ledger ID. An idle event records a
+normalizes native tools such as `bash` and `read` and matches MCP servers by
+the prefix OpenCode adds to each tool. If two server names produce the same
+prefix or both match, the adapter keeps the native tool name. A policy that
+depends on resolving a server alias by URL can produce a different result
+than in Claude Code. The adapter does not resolve URLs or attribute model
+costs and tokens.
+
+Discovery checks for the CLI, app and user configuration. Last activity uses
+modification times from the legacy storage tree, SQLite database and write-ahead
+log without reading session contents. The authority scan
+reads configured MCP servers and the default shell permission from
+`opencode.json` and `opencode.jsonc` in the discovered user config directory.
+Project-specific overrides and third-party plugin inventories are outside
+this scan.
+
+Each native session has its own ledger ID. An idle event records a
 stop, since the user can resume the session. Deletion records a session end.
 Session and tool records use the existing ledger. `kontext doctor` reports
 local wiring. Hosted inventory stays discovery-only for OpenCode. Separate

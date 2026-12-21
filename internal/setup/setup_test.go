@@ -23,6 +23,7 @@ import (
 	"github.com/kontext-security/kontext/internal/installation"
 	"github.com/kontext-security/kontext/internal/managedconfig"
 	"github.com/kontext-security/kontext/internal/managedobserve"
+	"github.com/kontext-security/kontext/internal/opencodemanaged"
 )
 
 type execCall struct {
@@ -871,6 +872,10 @@ func TestUninstallReversesSetupKeepingIdentity(t *testing.T) {
 	if err := Run(context.Background(), h.options("tok-123", server)); err != nil {
 		t.Fatal(err)
 	}
+	plugin := opencodemanaged.UserHooksPath(h.home)
+	if _, err := os.Stat(plugin); err != nil {
+		t.Fatalf("self-serve OpenCode plugin missing after setup: %v", err)
+	}
 
 	// A legacy user hook installed before the cutover is removed, foreign hooks survive.
 	settingsPath := filepath.Join(h.home, ".claude", "settings.json")
@@ -921,6 +926,9 @@ func TestUninstallReversesSetupKeepingIdentity(t *testing.T) {
 	}
 	if _, err := os.Stat(managedSettingsPath); !os.IsNotExist(err) {
 		t.Fatal("managed settings not removed")
+	}
+	if _, err := os.Stat(plugin); !os.IsNotExist(err) {
+		t.Fatalf("self-serve OpenCode plugin not removed: %v", err)
 	}
 	// Identity kept for endpoint continuity.
 	if _, err := installation.LoadFile(installation.UserPath()); err != nil {
@@ -980,6 +988,17 @@ func TestUninstallWarnsAndContinuesWhenCodexHooksMalformed(t *testing.T) {
 
 func TestUninstallKeepsManagedHooksWhenOrganizationManaged(t *testing.T) {
 	h := newHarness(t)
+	plugin := opencodemanaged.UserHooksPath(h.home)
+	before, err := opencodemanaged.Template(claudemanaged.DefaultKontextBinary)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Dir(plugin), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(plugin, before, 0o600); err != nil {
+		t.Fatal(err)
+	}
 	if err := os.MkdirAll(filepath.Dir(systemConfigPath), 0o755); err != nil {
 		t.Fatal(err)
 	}
@@ -1014,6 +1033,9 @@ func TestUninstallKeepsManagedHooksWhenOrganizationManaged(t *testing.T) {
 
 	if _, err := os.Stat(managedSettingsPath); err != nil {
 		t.Fatalf("managed settings removed with organization config present: %v", err)
+	}
+	if after, err := os.ReadFile(plugin); err != nil || !bytes.Equal(after, before) {
+		t.Fatalf("organization-managed OpenCode plugin removed or changed: %v", err)
 	}
 	for _, want := range []string{
 		"Organization-managed install detected",

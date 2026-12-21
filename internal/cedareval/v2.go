@@ -153,7 +153,9 @@ func validateInputV2(input ToolUseInputV2) error {
 	if !validText(input.EndpointID, 1024) {
 		return fmt.Errorf("cedareval: endpoint id must contain 1 to 1024 characters")
 	}
-	if input.AgentID != AgentClaudeCodeV2 && input.AgentID != AgentCodexV2 && input.AgentID != AgentCursorV2 && input.AgentID != AgentAntigravityV2 && input.AgentID != AgentOpenCodeV2 {
+	switch input.AgentID {
+	case AgentClaudeCodeV2, AgentCodexV2, AgentCursorV2, AgentAntigravityV2, AgentOpenCodeV2:
+	default:
 		return fmt.Errorf("cedareval: unsupported agent %q", input.AgentID)
 	}
 	if !validText(input.SessionID, 1024) {

@@ -86,8 +86,15 @@ func scanAgent(ctx context.Context, descriptor Descriptor, home string, env func
 		} else {
 			root = filepath.Join(home, root)
 		}
+		var extraFiles []string
+		if descriptor.ID == "opencode" {
+			// Newer clients keep sessions in SQLite beside the legacy storage
+			// tree. Use modification times only, including uncheckpointed writes.
+			dir := filepath.Dir(root)
+			extraFiles = []string{filepath.Join(dir, "opencode.db"), filepath.Join(dir, "opencode.db-wal")}
+		}
 		var incomplete bool
-		agent.LastActivityAt, incomplete = lastActivity(ctx, root)
+		agent.LastActivityAt, incomplete = lastActivity(ctx, root, extraFiles...)
 		inv.Incomplete = inv.Incomplete || incomplete
 	}
 	return agent, true
@@ -209,17 +216,24 @@ func configDirs(d Descriptor, home string, env func(string) string) []string {
 	return paths
 }
 
-func lastActivity(ctx context.Context, root string) (*string, bool) {
+func lastActivity(ctx context.Context, root string, extraFiles ...string) (*string, bool) {
 	ctx, cancel := context.WithTimeout(ctx, 200*time.Millisecond)
 	defer cancel()
 	var newest time.Time
 	var incomplete bool
 	visited := 0
 	info, err := os.Lstat(root)
-	if err != nil || (!info.IsDir() && !info.Mode().IsRegular()) {
-		return nil, ctx.Err() != nil
+	if err == nil && (info.IsDir() || info.Mode().IsRegular()) {
+		newest = info.ModTime()
 	}
-	newest = info.ModTime()
+	for _, path := range extraFiles {
+		if ctx.Err() != nil {
+			return nil, true
+		}
+		if f, err := os.Lstat(path); err == nil && f.Mode().IsRegular() && f.ModTime().After(newest) {
+			newest = f.ModTime()
+		}
+	}
 	var walk func(string, int)
 	walk = func(dir string, depth int) {
 		if incomplete || ctx.Err() != nil {
@@ -279,7 +293,7 @@ func lastActivity(ctx context.Context, root string) (*string, bool) {
 			}
 		}
 	}
-	if info.IsDir() {
+	if err == nil && info.IsDir() {
 		walk(root, 0)
 	}
 	incomplete = incomplete || ctx.Err() != nil

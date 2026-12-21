@@ -98,6 +98,8 @@ func Uninstall(ctx context.Context, opts Options) error {
 	}
 	if err := hookinstall.Remove(hookinstall.Options{
 		Scope: hookinstall.User, Home: home, Setup: true, ClaudePath: managedSettingsPath, CursorPath: cursorHooksPath, CodexPath: codexSystemHooks,
+		// On a managed Mac the organization's daemon owns the per-user plugin.
+		Skip: func(file hookinstall.File) bool { return organizationManaged && file.Kind == "opencode" },
 		Report: func(r hookinstall.Result) {
 			switch r.File.Kind {
 			case "codex":

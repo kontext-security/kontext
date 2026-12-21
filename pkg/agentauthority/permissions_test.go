@@ -86,6 +86,41 @@ func TestCursorCacheAndUnknown(t *testing.T) {
 	}
 }
 
+func TestOpenCodeXDGConfig(t *testing.T) {
+	home := fixtureHome(t, "home_empty")
+	outside := fixtureHome(t, "home_empty")
+	t.Setenv("OPENCODE_CONFIG_DIR", "")
+	t.Setenv("XDG_CONFIG_HOME", filepath.Join(home, "custom"))
+	writeFixture(t, home, "custom/opencode/opencode.json", `{"mcp":{"local":{"command":["node"]}}}`)
+	writeFixture(t, home, "custom/opencode/opencode.jsonc", `{"permission":{"bash":"allow"}}`)
+	writeFixture(t, home, ".config/opencode/opencode.json", `{"permission":{"bash":"ask"}}`)
+	scanAt := func(path string) Agent {
+		locations := []AgentLocation{{ID: "opencode", ConfigPath: path}}
+		return Scan(context.Background(), home, Environment{}, locations, fixtureTime).Agents[0]
+	}
+	a := scanAt("~/custom/opencode")
+	if len(a.MCPServers) != 1 || a.MCPServers[0].Name != "local" || a.Permissions.DefaultMode == nil || *a.Permissions.DefaultMode != "auto" {
+		t.Fatalf("missed discovered XDG files: %+v", a)
+	}
+	if mode := scanAt("~/.config/opencode").Permissions.DefaultMode; mode == nil || *mode != "default" {
+		t.Fatal("XDG replaced the supplied config path")
+	}
+	t.Setenv("OPENCODE_CONFIG_DIR", filepath.Join(home, ".config/opencode"))
+	if mode := scanAt("~/custom/opencode").Permissions.DefaultMode; mode == nil || *mode != "default" {
+		t.Fatal("explicit OpenCode directory did not take precedence")
+	}
+	t.Setenv("OPENCODE_CONFIG_DIR", "")
+	t.Setenv("XDG_CONFIG_HOME", "custom")
+	if scanAt("~/custom/opencode").Permissions.DefaultMode != nil {
+		t.Fatal("relative XDG authorized an extra config directory")
+	}
+	writeFixture(t, outside, "opencode/opencode.json", `{"permission":"allow"}`)
+	t.Setenv("XDG_CONFIG_HOME", outside)
+	if scanAt(filepath.Join(outside, "opencode")).Permissions.DefaultMode != nil {
+		t.Fatal("read an XDG config outside home")
+	}
+}
+
 func TestPermissionConfigCacheAndOverrides(t *testing.T) {
 	home := fixtureHome(t, "home_empty")
 	for _, key := range []string{"CLINE_DATA_DIR", "CLINE_DIR", "OPENCODE_CONFIG_DIR"} {

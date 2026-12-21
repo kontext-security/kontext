@@ -29,10 +29,12 @@ OpenCode v1 loads the [local plugin](https://opencode.ai/v1/docs/plugins/) at
 startup. Restart running OpenCode instances after installation or removal.
 OpenCode and Antigravity use per-user files on managed Macs too. The user's
 daemon installs them when the agent is present. An isolated home or a different
-XDG configuration root needs its own installation. The plugin requires no
-third-party JavaScript imports. Its executable path is an absolute string passed
-directly to the OS. Input travels over stdin. A modified or foreign plugin at
-the target path is left alone and must be resolved before installation.
+XDG configuration root needs its own installation. When using a custom
+`XDG_CONFIG_HOME`, use the same absolute path for setup, OpenCode, the
+daemon and removal. A shell-only override may be absent from launchd.
+The plugin has no third-party JavaScript dependencies. It runs the CLI by
+absolute path and sends input over stdin. A modified or foreign plugin at the
+target path is left alone and must be resolved before installation.
 
 Cowork starts Claude with a per-session `CLAUDE_CONFIG_DIR`, so it reads only
 Claude's machine-wide managed settings. Self-serve does not write them: Cowork

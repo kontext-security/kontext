@@ -55,13 +55,6 @@ func scanCached(ctx context.Context, home string, env Environment, agents []Agen
 	if within(home, clineData) {
 		g.roots = append(g.roots, filepath.Join(clineData, "globalState.json"), filepath.Join(clineData, "settings/cline_mcp_settings.json"))
 	}
-	opencodeDir := strings.TrimSpace(os.Getenv("OPENCODE_CONFIG_DIR"))
-	if opencodeDir != "" {
-		opencodeDir = configPath(home, opencodeDir)
-		if within(home, opencodeDir) {
-			g.roots = append(g.roots, filepath.Join(opencodeDir, "opencode.json"), filepath.Join(opencodeDir, "opencode.jsonc"))
-		}
-	}
 	g.use("host", "credentials")
 	g.credentials()
 	for _, location := range agents {
@@ -147,10 +140,22 @@ func scanCached(ctx context.Context, home string, env Environment, agents []Agen
 			g.generic(a, filepath.Join(base, "settings.json"), "amp.mcpServers")
 		case "opencode":
 			g.use(id, "mcp", "permissions")
-			if opencodeDir != "" {
-				base = opencodeDir
+			dir := strings.TrimSpace(os.Getenv("OPENCODE_CONFIG_DIR"))
+			if dir != "" {
+				base = configPath(home, dir)
 			}
-			g.layeredPermissions(a, base, []string{"opencode.json", "opencode.jsonc"}, readers.OpenCode)
+			// XDG only authorizes the location selected by discovery.
+			xdg := os.Getenv("XDG_CONFIG_HOME")
+			discoveredXDG := filepath.IsAbs(xdg) && base == filepath.Join(xdg, "opencode")
+			files := []string{"opencode.json", "opencode.jsonc"}
+			roots := g.roots
+			if (dir != "" || discoveredXDG) && within(home, base) {
+				for _, file := range files {
+					g.roots = append(g.roots, filepath.Join(base, file))
+				}
+			}
+			g.layeredPermissions(a, base, files, readers.OpenCode)
+			g.roots = roots
 		case "openclaw":
 			// The canonical filename wins over the legacy Clawdbot filename.
 			g.use(id, "mcp", "plugins", "permissions")

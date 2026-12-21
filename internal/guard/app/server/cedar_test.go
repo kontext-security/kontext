@@ -2,12 +2,17 @@ package server
 
 import (
 	"context"
+	"encoding/json"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/kontext-security/kontext/internal/agent"
+	"github.com/kontext-security/kontext/internal/agent/claude"
+	"github.com/kontext-security/kontext/internal/agent/opencode"
 	"github.com/kontext-security/kontext/internal/cedareval"
 	"github.com/kontext-security/kontext/internal/cedarpolicy"
+	guardhookruntime "github.com/kontext-security/kontext/internal/guard/hookruntime"
 	"github.com/kontext-security/kontext/internal/guard/risk"
 	"github.com/kontext-security/kontext/internal/shellprojection"
 )
@@ -1529,6 +1534,77 @@ func TestOpenCodeCedarAgentScope(t *testing.T) {
 		got, err := provider.DecideHook(context.Background(), event)
 		if err != nil || got.Cedar == nil || got.Cedar.Mapping.EvaluationState != cedareval.EvaluationStateEvaluated || (got.Decision == risk.DecisionDeny) != (agent == "opencode") {
 			t.Fatalf("%s decision: %+v %v", agent, got, err)
+		}
+	}
+}
+
+// Start at each agent's native payload. A test that builds a normalized
+// HookEvent directly would miss differences in the adapters or their replies.
+func TestOpenCodeAndClaudeCedarParity(t *testing.T) {
+	const policy = `@id("allow") permit(principal, action, resource);
+	@id("private-read") forbid(principal, action, resource == Kontext::Tool::"Read")
+	  when { context.inputJson like "*file_path*private.txt*" };
+	@id("git") forbid(principal, action, resource == Kontext::Tool::"shell")
+	  when { context.shell.program == "git" };
+	@id("profile") forbid(principal, action, resource == Kontext::Tool::"github-mcp/get_me");`
+	for _, mode := range []cedareval.RolloutMode{cedareval.RolloutModeEnforce, cedareval.RolloutModeObserve} {
+		deployment := cedarTestDeployment(t, mode, policy)
+		snapshot := cedarpolicy.Snapshot{Deployment: &deployment, State: cedarpolicy.StateSuccess}
+		current := staticHookPolicy{decision: risk.RiskDecision{Decision: risk.DecisionAllow}}
+		provider := newCedarPolicyProvider(current, staticCedarSnapshots{snapshot: snapshot}, CedarEnforcementRemote)
+		check := func(adapter agent.Agent, payload, toolID string, deny bool) {
+			t.Helper()
+			event, err := adapter.DecodeHookInput([]byte(payload))
+			if err != nil {
+				t.Fatal(err)
+			}
+			decision, err := provider.DecideHook(t.Context(), riskEventFromHookEvent(event))
+			if err != nil {
+				t.Fatal(err)
+			}
+			evidence := decision.Cedar
+			if evidence == nil || evidence.ToolID != toolID || evidence.Mapping.EvaluationState != cedareval.EvaluationStateEvaluated ||
+				(evidence.Mapping.DerivedCedarAction == cedareval.DerivedCedarActionDeny) != deny {
+				t.Fatalf("%s %s %s: unexpected Cedar evidence %+v", mode, event.Agent, toolID, evidence)
+			}
+			result := guardhookruntime.ApplyRemote(event, hookResultFromRiskDecision(decision))
+			out, err := adapter.EncodeHookResult(event, result)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var reply struct {
+				Decision           string
+				HookSpecificOutput struct{ PermissionDecision string }
+			}
+			if err := json.Unmarshal(out, &reply); err != nil {
+				t.Fatal(err)
+			}
+			got := reply.Decision
+			if adapter.Name() == "claude" {
+				got = reply.HookSpecificOutput.PermissionDecision
+			}
+			want := ""
+			if deny && mode == cedareval.RolloutModeEnforce {
+				want = "deny"
+			}
+			if got != want {
+				t.Fatalf("%s %s %s: reply %s, want decision %q", mode, event.Agent, toolID, out, want)
+			}
+		}
+
+		const claudePre = `{"hook_event_name":"PreToolUse","session_id":"s","tool_use_id":"c",`
+		const openCodePre = `{"event":"pre-tool-use","sessionID":"s","callID":"c",`
+		for _, tc := range []struct {
+			toolID, claudeInput, openCodeInput string
+			deny                               bool
+		}{
+			{"Read", `"tool_name":"Read","tool_input":{"file_path":"public.txt"}`, `"tool":"read","args":{"filePath":"public.txt"}`, false},
+			{"Read", `"tool_name":"Read","tool_input":{"file_path":"private.txt"}`, `"tool":"read","args":{"filePath":"private.txt"}`, true},
+			{"shell", `"tool_name":"Bash","tool_input":{"command":"git status"}`, `"tool":"bash","args":{"command":"git status"}`, true},
+			{"github-mcp/get_me", `"tool_name":"mcp__gh__get_me","tool_input":{}`, `"tool":"gh_get_me","server":"gh","args":{}`, true},
+		} {
+			check(&claude.Claude{}, claudePre+tc.claudeInput+"}", tc.toolID, tc.deny)
+			check(opencode.OpenCode{}, openCodePre+tc.openCodeInput+"}", tc.toolID, tc.deny)
 		}
 	}
 }
