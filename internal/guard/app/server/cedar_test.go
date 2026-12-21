@@ -1516,3 +1516,19 @@ func TestCedarDecisionReasonDistinguishesDenyCauses(t *testing.T) {
 		})
 	}
 }
+
+func TestOpenCodeCedarAgentScope(t *testing.T) {
+	const policy = `@id("allow") permit(principal, action, resource);
+ @id("opencode-only") forbid(principal, action, resource)
+   when { context.agent == Kontext::Agent::"anomaly-opencode" };`
+	deployment := cedarTestDeployment(t, cedareval.RolloutModeEnforce, policy)
+	provider := newCedarPolicyProvider(staticHookPolicy{}, staticCedarSnapshots{snapshot: cedarpolicy.Snapshot{Deployment: &deployment, State: cedarpolicy.StateSuccess}}, CedarEnforcementRemote)
+	for _, agent := range []string{"opencode", "codex"} {
+		event := cedarHookEvent("Read", map[string]any{"file_path": "sample.txt"})
+		event.Agent = agent
+		got, err := provider.DecideHook(context.Background(), event)
+		if err != nil || got.Cedar == nil || got.Cedar.Mapping.EvaluationState != cedareval.EvaluationStateEvaluated || (got.Decision == risk.DecisionDeny) != (agent == "opencode") {
+			t.Fatalf("%s decision: %+v %v", agent, got, err)
+		}
+	}
+}

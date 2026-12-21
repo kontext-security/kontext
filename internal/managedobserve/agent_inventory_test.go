@@ -18,6 +18,7 @@ import (
 	"github.com/kontext-security/kontext/internal/guard/store/sqlite"
 	"github.com/kontext-security/kontext/internal/hermetic"
 	"github.com/kontext-security/kontext/internal/managedconfig"
+	"github.com/kontext-security/kontext/internal/opencodemanaged"
 	"github.com/kontext-security/kontext/internal/privacyfolder"
 )
 
@@ -392,6 +393,81 @@ func swapCursorSystemHooks(t *testing.T, path string) {
 	previous := cursorSystemHooksPath
 	cursorSystemHooksPath = path
 	t.Cleanup(func() { cursorSystemHooksPath = previous })
+}
+
+func TestOpenCodeWiringStaysLocal(t *testing.T) {
+	hermetic.NotOnWindows(t, "ENG-1001", "OpenCode plugins aren't installed on Windows yet")
+	home := hermetic.Home(t)
+	for _, d := range agentinventory.Catalog {
+		if d.ConfigEnv != "" {
+			t.Setenv(d.ConfigEnv, "")
+		}
+	}
+	t.Setenv("OPENCLAW_HOME", "")
+	dir := filepath.Join(home, ".config", "opencode")
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "opencode.json"), []byte("{}"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	holder := &agentInventoryHolder{}
+	dbPath := filepath.Join(home, "guard.db")
+	ready, done := make(chan struct{}), make(chan struct{})
+	go func() { defer close(done); holder.run(ctx, DaemonOptions{}, dbPath, ready) }()
+	t.Cleanup(func() { cancel(); <-done })
+	select {
+	case <-ready:
+	case <-time.After(10 * time.Second):
+		t.Fatal("initial scan did not finish")
+	}
+	local := LoadAgentInventory(dbPath)
+	if local == nil || len(local.Agents) != 1 || local.Agents[0].ID != "opencode" || local.Agents[0].Wired != agentinventory.WiredNo {
+		t.Fatalf("local inventory = %+v", local)
+	}
+	remote, ok := holder.Fact()
+	if !ok || len(remote.Agents) != 1 || remote.Agents[0].ID != "opencode" || remote.Agents[0].Wired != agentinventory.WiredUnsupported {
+		t.Fatalf("upload inventory = %+v", remote)
+	}
+}
+
+func TestOpenCodeWired(t *testing.T) {
+	hermetic.NotOnWindows(t, "ENG-1001", "OpenCode plugins aren't installed on Windows yet")
+	home := hermetic.Home(t)
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	path := opencodemanaged.UserHooksPath(home)
+	if got := openCodeWired(); got != agentinventory.WiredNo {
+		t.Fatalf("no file = %s", got)
+	}
+	binary := hermetic.KontextBinary(t, t.TempDir())
+	raw, err := opencodemanaged.Template(binary)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, raw, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for _, scope := range []managedconfig.Scope{managedconfig.ScopeUser, managedconfig.ScopeSystem} {
+		if got := AgentWiring(scope)["opencode"](); got != agentinventory.WiredYes {
+			t.Fatalf("%s installed = %s", scope, got)
+		}
+	}
+	if err := os.Remove(binary); err != nil {
+		t.Fatal(err)
+	}
+	if got := openCodeWired(); got != agentinventory.WiredError {
+		t.Fatalf("deleted binary = %s", got)
+	}
+	if err := os.WriteFile(path, []byte("my own plugin"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if got := openCodeWired(); got != agentinventory.WiredNo {
+		t.Fatalf("foreign plugin = %s", got)
+	}
 }
 
 // Antigravity's hooks live only in the user's home, at every scope. Ways this can

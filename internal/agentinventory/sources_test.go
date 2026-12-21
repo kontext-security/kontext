@@ -86,7 +86,7 @@ func TestHookInstallWithoutAgentListsNothing(t *testing.T) {
 	if len(inv.Agents) != 0 {
 		t.Fatalf("hook files listed agents: %+v", inv.Agents)
 	}
-	for _, id := range []string{"cursor", "codex", "claude_code", "gemini_cli", "antigravity"} {
+	for _, id := range []string{"cursor", "codex", "claude_code", "gemini_cli", "antigravity", "opencode"} {
 		if got := sourceOf(t, inv, id+"/presence"); got.Status != agentauthority.StatusComplete || len(got.Reasons) != 0 {
 			t.Fatalf("%s presence = %+v", id, got)
 		}
@@ -115,6 +115,8 @@ func TestAgentOwnedFilesBesideHooksAreConfigured(t *testing.T) {
 		{"gemini own settings", "gemini_cli", ".gemini/settings.json", `{}`},
 		{"antigravity state", "antigravity", ".gemini/antigravity/state.json", `{}`},
 		{"antigravity config", "antigravity", ".gemini/config/mcp_config.json", `{}`},
+		{"opencode config", "opencode", ".config/opencode/opencode.json", `{}`},
+		{"opencode own plugin", "opencode", ".config/opencode/plugins/kontext.js", `export default async () => ({})`},
 		{"malformed hook file is not ours", "cursor", ".cursor/hooks.json", `{`},
 	} {
 		t.Run(tt.name, func(t *testing.T) {

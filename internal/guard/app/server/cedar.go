@@ -508,6 +508,8 @@ func cedarInputsV2(principal cedareval.EvaluationPrincipal, event risk.HookEvent
 		agentID = cedareval.AgentCursorV2
 	case "antigravity", cedareval.AgentAntigravityV2:
 		agentID = cedareval.AgentAntigravityV2
+	case "opencode", cedareval.AgentOpenCodeV2:
+		agentID = cedareval.AgentOpenCodeV2
 	}
 	base := cedareval.ToolUseInputV2{
 		Version:    cedareval.RequestContractVersionV2,

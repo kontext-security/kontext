@@ -11,7 +11,7 @@ import (
 // leave every byte they write identical; regenerate only for an intended MDM
 // change with KONTEXT_UPDATE_SYSTEM_PIN=1.
 func TestSystemScopeOutputPinned(t *testing.T) {
-	// Both halves: the package's files and the one the user's daemon writes.
+	// Both halves: the package's files and those the user's daemon writes.
 	opts, defs := managedInstall(t)
 	root := filepath.Dir(opts.Binary)
 	for _, d := range defs {

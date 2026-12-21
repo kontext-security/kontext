@@ -22,6 +22,7 @@ import (
 	"github.com/kontext-security/kontext/internal/claudemanaged"
 	"github.com/kontext-security/kontext/internal/codexmanaged"
 	"github.com/kontext-security/kontext/internal/cursormanaged"
+	"github.com/kontext-security/kontext/internal/opencodemanaged"
 	"github.com/kontext-security/kontext/internal/platform"
 	"github.com/kontext-security/kontext/internal/privacyfolder"
 )
@@ -40,6 +41,15 @@ type File struct {
 	Path  string `json:"path"`
 	Scope Scope  `json:"scope"`
 }
+
+// Read applies the same path checks during installation, diagnosis and repair.
+func (file File) Read() ([]byte, error) {
+	if file.Kind == "opencode" {
+		return opencodemanaged.ReadFile(file.Path)
+	}
+	return os.ReadFile(file.Path)
+}
+
 type Definition struct {
 	Agent    string                       `json:"agent"`
 	Name     string                       `json:"name"`
@@ -99,14 +109,14 @@ func definitions(scope Scope, home, codexHome string) ([]Definition, error) {
 		{Agent: "codex", Name: "Codex", Files: []File{{"codex", filepath.Join(codexDir, "hooks.json"), scope}, {"feature", filepath.Join(codexDir, "config.toml"), scope}}, Validate: codexmanaged.ValidateInstalled},
 		{Agent: "cursor", Name: "Cursor", Files: []File{cursor}, Validate: cursormanaged.ValidateInstalled},
 	}
-	// Antigravity documents no machine-wide hooks location, so at system scope
-	// too its file is the user's. Without a home (root passes none: its own is
-	// never that user's) the path is a placeholder, never one relative to the
-	// working directory.
+	// Antigravity and OpenCode use per-user files even at system scope.
+	// With no home (root passes none), use a placeholder rather than a path
+	// relative to the working directory.
 	if scope == System && !filepath.IsAbs(home) {
 		home = perUserHome
 	}
 	defs = append(defs, Definition{Agent: "antigravity", Name: "Antigravity", Files: []File{{"antigravity", antigravitymanaged.UserHooksPath(home), User}}, Validate: antigravitymanaged.ValidateInstalled})
+	defs = append(defs, Definition{Agent: "opencode", Name: "OpenCode", Files: []File{{"opencode", opencodemanaged.UserHooksPath(home), User}}, Validate: opencodemanaged.ValidateInstalled})
 	return defs, nil
 }
 
@@ -142,7 +152,7 @@ var runtimeGOOS = runtime.GOOS
 // Code runs a hook without a shell (its exec form). Codex runs every hook
 // command through PowerShell, and a user's Codex hooks are written for it
 // (codexmanaged.PowerShellForm); its machine-wide hooks are not written yet,
-// and Cursor's and Antigravity's behaviour on Windows is unverified.
+// and Cursor, Antigravity and OpenCode are unverified on Windows.
 const windowsUnsupported = "unsupported-on-windows"
 
 // windowsHooksOnByDefault is the reason Codex's feature flag is left alone
@@ -424,7 +434,7 @@ func installableName(binary string) bool {
 // setupTolerates lists the files setup reports instead of failing on: the
 // optional Codex feature flag, and any file an uninstall cannot clean.
 func setupTolerates(opts Options, kind string, remove bool) bool {
-	return opts.Setup && (kind == "feature" || remove && (kind == "codex" || kind == "cursor" || kind == "claude-user" || kind == "antigravity"))
+	return opts.Setup && (kind == "feature" || remove && (kind == "codex" || kind == "cursor" || kind == "claude-user" || kind == "antigravity" || kind == "opencode"))
 }
 
 func plan(file File, opts Options, remove bool) (change, error) {
@@ -451,12 +461,12 @@ func plan(file File, opts Options, remove bool) (change, error) {
 	}
 	// A dangling link in the home folder reads as missing but cannot be
 	// written; fail while planning, before any file changes.
-	if err == nil && file.Scope == User && info.Mode()&os.ModeSymlink != 0 {
+	if err == nil && file.Scope == User && file.Kind != "opencode" && info.Mode()&os.ModeSymlink != 0 {
 		if _, err := filepath.EvalSymlinks(file.Path); err != nil {
 			return c, fmt.Errorf("resolve %s symlink: %w", file.Path, err)
 		}
 	}
-	c.before, err = os.ReadFile(file.Path)
+	c.before, err = file.Read()
 	c.missing = errors.Is(err, os.ErrNotExist)
 	if err != nil && !c.missing {
 		return c, err
@@ -473,6 +483,19 @@ func plan(file File, opts Options, remove bool) (change, error) {
 		return c, nil
 	}
 	switch file.Kind {
+	case "opencode":
+		// This is an executable plugin. Only replace or remove the exact
+		// generated file, even when a foreign file has the same name.
+		if !c.missing && !opencodemanaged.IsManaged(c.before) {
+			if remove {
+				c.result.Reason = "foreign"
+				return c, nil
+			}
+			return c, errors.New("refusing to overwrite an unrecognized OpenCode plugin")
+		}
+		if !remove {
+			c.after, err = opencodemanaged.Template(opts.Binary)
+		}
 	case "claude":
 		if !c.missing && !claudemanaged.IsManagedSettingsDropIn(c.before) {
 			if remove {
@@ -603,7 +626,7 @@ func apply(c change, opts Options) error {
 				return err
 			}
 		}
-		current, err := os.ReadFile(file.Path)
+		current, err := file.Read()
 		if err != nil && !errors.Is(err, os.ErrNotExist) {
 			return err
 		}
@@ -614,6 +637,9 @@ func apply(c change, opts Options) error {
 	}
 	if err := unchanged(); err != nil {
 		return err
+	}
+	if file.Kind == "opencode" {
+		return applyOpenCode(c, unchanged)
 	}
 	// ponytail: the privileged writer keeps no backup; Kontext only changes its
 	// own entries in a machine-wide file.

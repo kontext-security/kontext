@@ -12,6 +12,7 @@ find, because the background agent there repairs hooks and adds them later.
 | user | Codex | `~/.codex/hooks.json`, `~/.codex/config.toml` |
 | user | Cursor | `~/.cursor/hooks.json` |
 | user | Antigravity | `~/.gemini/config/hooks.json` |
+| user | OpenCode v1 | `~/.config/opencode/plugins/kontext.js` or `$XDG_CONFIG_HOME/opencode/plugins/kontext.js` |
 | system | Claude Code | `/Library/Application Support/ClaudeCode/managed-settings.d/20-kontext.json` |
 | system | Codex | `/etc/codex/hooks.json`, `/etc/codex/config.toml` |
 | system | Cursor | `/Library/Application Support/Cursor/hooks.json` |
@@ -23,6 +24,15 @@ Setup stops before writing anything when a Claude, Codex or Cursor file cannot
 take the hooks. Organization packages install the system set; their output is
 pinned byte for byte by `TestSystemScopeOutputPinned`. The managed config
 contract remains `agent: claude`.
+
+OpenCode v1 loads the [local plugin](https://opencode.ai/v1/docs/plugins/) at
+startup. Restart running OpenCode instances after installation or removal.
+OpenCode and Antigravity use per-user files on managed Macs too. The user's
+daemon installs them when the agent is present. An isolated home or a different
+XDG configuration root needs its own installation. The plugin requires no
+third-party JavaScript imports. Its executable path is an absolute string passed
+directly to the OS. Input travels over stdin. A modified or foreign plugin at
+the target path is left alone and must be resolved before installation.
 
 Cowork starts Claude with a per-session `CLAUDE_CONFIG_DIR`, so it reads only
 Claude's machine-wide managed settings. Self-serve does not write them: Cowork
@@ -85,7 +95,7 @@ On Windows, Claude Code hooks are written in exec form: `command` is the
 absolute path of `kontext.exe` and `args` carries the rest, because Claude Code
 runs a one-line hook command through PowerShell there. A user's Codex hooks
 are written too, as a command PowerShell can run, since Codex runs every hook
-through it. Codex's machine-wide hooks and Cursor's and Antigravity's files are
+through it. Machine-wide Codex hooks and the files for Cursor, Antigravity and OpenCode are
 skipped and reported as `unsupported-on-windows`. System scope writes Claude
 Code's managed drop-in under Program Files and needs `--binary`:
 

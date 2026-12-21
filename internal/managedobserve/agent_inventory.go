@@ -16,6 +16,7 @@ import (
 	"github.com/kontext-security/kontext/internal/guard/store/sqlite"
 	"github.com/kontext-security/kontext/internal/managedconfig"
 	"github.com/kontext-security/kontext/internal/managedstream"
+	"github.com/kontext-security/kontext/internal/opencodemanaged"
 	"github.com/kontext-security/kontext/internal/privacyfolder"
 )
 
@@ -64,6 +65,7 @@ func agentWiring(paths codexmanaged.InstallationPaths, pathsErr error, scope man
 		},
 		"cursor":      func() agentinventory.Wired { return cursorWired(scope) },
 		"antigravity": antigravityWired,
+		"opencode":    openCodeWired,
 	}
 }
 
@@ -93,7 +95,34 @@ func antigravityWired() agentinventory.Wired {
 	case err != nil:
 		return agentinventory.WiredNo
 	}
-	// A hook naming a missing binary passes every call without recording it.
+	return userHookBinaryWired(home, binary)
+}
+
+func openCodeWired() agentinventory.Wired {
+	home, err := os.UserHomeDir()
+	if err != nil || !filepath.IsAbs(home) {
+		return agentinventory.WiredError
+	}
+	path := opencodemanaged.UserHooksPath(home)
+	if privacyfolder.Guarded(home, path) {
+		return agentinventory.WiredError
+	}
+	raw, err := opencodemanaged.ReadFile(path)
+	switch {
+	case errors.Is(err, os.ErrNotExist):
+		return agentinventory.WiredNo
+	case err != nil:
+		return agentinventory.WiredError
+	}
+	binary, err := opencodemanaged.ValidateInstalled(raw)
+	if err != nil {
+		return agentinventory.WiredNo
+	}
+	return userHookBinaryWired(home, binary)
+}
+
+// A hook naming a missing binary passes every call without recording it.
+func userHookBinaryWired(home, binary string) agentinventory.Wired {
 	if privacyfolder.Guarded(home, binary) {
 		return agentinventory.WiredError
 	}
@@ -233,6 +262,14 @@ func (h *agentInventoryHolder) run(ctx context.Context, opts DaemonOptions, dbPa
 		if ctx.Err() == nil {
 			if err := writeJSONBreadcrumb(AgentInventoryPath(dbPath), inv); err != nil {
 				opts.Diagnostic.Printf("write agent inventory breadcrumb: %v\n", err)
+			}
+			// The v1 inventory contract accepts OpenCode for discovery only.
+			// Keep wiring in the local doctor breadcrumb above. Sending it in
+			// either upload path would invalidate the entire batch.
+			for i := range inv.Agents {
+				if inv.Agents[i].ID == "opencode" {
+					inv.Agents[i].Wired = agentinventory.WiredUnsupported
+				}
 			}
 			h.mu.Lock()
 			h.inventory, h.present = inv, true

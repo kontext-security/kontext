@@ -67,7 +67,11 @@ func scanAgent(ctx context.Context, descriptor Descriptor, home string, env func
 	if descriptor.ID == "claude_cowork" {
 		agent.Sandboxed = coworkSandbox(ctx, home, now, opts.HasCoworkSession)
 	}
-	if descriptor.ID == "claude_code" || descriptor.ID == "claude_cowork" || descriptor.ID == "codex" || descriptor.ID == "cursor" || descriptor.ID == "antigravity" {
+	switch descriptor.ID {
+	case "claude_code", "claude_cowork", "codex", "cursor", "antigravity", "opencode":
+		if descriptor.ID == "opencode" && runtime.GOOS == "windows" {
+			break
+		}
 		agent.Wired = WiredError
 		if evaluate := opts.Wired[descriptor.ID]; evaluate != nil {
 			agent.Wired = evaluate()

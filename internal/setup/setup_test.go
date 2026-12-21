@@ -54,6 +54,7 @@ func newHarnessOnAnyOS(t *testing.T) *harness {
 	t.Helper()
 	h := &harness{t: t, home: t.TempDir(), keychain: map[string]string{}}
 	hermetic.SetHome(t, h.home)
+	t.Setenv("XDG_CONFIG_HOME", "")
 	t.Setenv("CODEX_HOME", "")
 	overrideVar(t, &agentWiring, func() map[string]func() agentinventory.Wired {
 		return managedobserve.AgentWiringWithCodexPaths(codexmanaged.InstallationPaths{
@@ -217,6 +218,24 @@ func TestRunSkipsHooksForAbsentAgents(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(h.home, ".codex", "hooks.json")); err != nil {
 		t.Fatalf("present agents must install: %v", err)
+	}
+}
+
+func TestSetupPreservesForeignOpenCodePlugin(t *testing.T) {
+	h := newHarness(t)
+	path := filepath.Join(h.home, ".config", "opencode", "plugins", "kontext.js")
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte("my own plugin"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	err := Run(context.Background(), Options{Stdout: &h.out, Stderr: &h.errOut})
+	if err == nil || !strings.Contains(err.Error(), "check OpenCode plugin") {
+		t.Fatalf("unexpected preflight result: %v", err)
+	}
+	if data, err := os.ReadFile(path); err != nil || string(data) != "my own plugin" || len(h.keychain) != 0 {
+		t.Fatalf("preflight changed state: %v", err)
 	}
 }
 

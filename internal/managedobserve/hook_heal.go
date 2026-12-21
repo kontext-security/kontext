@@ -29,7 +29,7 @@ const hookWatchInterval = time.Minute
 // agent's hooks after an upgrade, never asking for an administrator because
 // every file it writes is in the user's home. For a self-serve config that is
 // every hook file; for an organization-managed config, whose package owns the
-// machine-wide files, only the files of agents that read none (Antigravity).
+// machine-wide files, only the per-user files of Antigravity and OpenCode.
 //
 // With an admin's desired state in the endpoint config (ADR-0012) the same
 // pass is the reconciler: watch.reconciler reports what it found for Claude
@@ -352,11 +352,12 @@ func newHookRepair(loaded managedconfig.LoadedConfig, log diagnostic.Logger) (fu
 func hookFilesFingerprint() string {
 	home, _ := os.UserHomeDir()
 	var b strings.Builder
-	add := func(path string) {
+	add := func(file hookinstall.File) {
+		path := file.Path
 		if privacyfolder.Guarded(home, path) {
 			return
 		}
-		data, err := os.ReadFile(path)
+		data, err := file.Read()
 		if errors.Is(err, os.ErrNotExist) {
 			return
 		}
@@ -364,7 +365,7 @@ func hookFilesFingerprint() string {
 	}
 	// The user copy mirrors the handlers of every machine-wide Claude source.
 	for _, path := range claudemanaged.MachineSettingsFiles(managedSettingsDropInPath, managedSettingsFilePath) {
-		add(path)
+		add(hookinstall.File{Path: path})
 	}
 	// The files the healer writes and, under a valid CODEX_HOME, the ones the
 	// explicit hooks command writes; an invalid CODEX_HOME hides neither.
@@ -376,7 +377,7 @@ func hookFilesFingerprint() string {
 				for _, file := range def.Files {
 					if !seen[file.Path] {
 						seen[file.Path] = true
-						add(file.Path)
+						add(file)
 					}
 				}
 			}

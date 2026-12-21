@@ -195,7 +195,7 @@ func diagnose(out io.Writer, scope Scope, defs []Definition, present func(string
 				fmt.Fprintf(out, "%s hooks: installed per user by the Kontext daemon; run `kontext doctor` as that user to check (%s)\n", def.Name, file.Path)
 				continue
 			}
-			raw, err := os.ReadFile(file.Path)
+			raw, err := file.Read()
 			binary := ""
 			if err == nil {
 				binary, err = def.Validate(raw)
@@ -381,6 +381,8 @@ func AgentPresent(agent, home string) bool {
 		command, app = "cursor-agent", "Cursor.app"
 	case "antigravity":
 		command, app = "agy", "Antigravity.app"
+	case "opencode":
+		command, app = "opencode", "OpenCode.app"
 	}
 	if _, err := exec.LookPath(command); err == nil {
 		return true
@@ -388,6 +390,9 @@ func AgentPresent(agent, home string) bool {
 	bins, apps := []string{"/opt/homebrew/bin", "/usr/local/bin"}, []string{"/Applications"}
 	if home != "" {
 		bins, apps = append(bins, filepath.Join(home, ".local", "bin")), append(apps, filepath.Join(home, "Applications"))
+		if agent == "opencode" {
+			bins = append(bins, filepath.Join(home, ".opencode", "bin"))
+		}
 	}
 	for _, dir := range bins {
 		if executable(filepath.Join(dir, command)) {
