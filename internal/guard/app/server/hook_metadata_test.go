@@ -48,12 +48,14 @@ func TestRiskHookEventPreservesProviderMetadata(t *testing.T) {
 func TestProviderMetadataReachesLedgerThroughHookTransport(t *testing.T) {
 	for _, test := range []struct {
 		name, input string
+		agent       string
 		fda         *bool
 		decode      func([]byte, string) (hook.Event, error)
 		want        map[string]any
 	}{
 		{
 			name:   "claude failure without tool response",
+			agent:  "claude",
 			fda:    boolPointer(true),
 			input:  `{"session_id":"sess_e2e","hook_event_name":"PostToolUseFailure","tool_name":"Bash","tool_use_id":"tool-1","tool_input":{"command":"npm test"},"duration_ms":4187,"error":"failed: Bearer secret-for-hook-test","is_interrupt":false,"permission_mode":"default"}`,
 			decode: hookruntime.DecodeClaudeEvent,
@@ -61,14 +63,22 @@ func TestProviderMetadataReachesLedgerThroughHookTransport(t *testing.T) {
 		},
 		{
 			name:   "codex permission mode with unavailable execution fields",
+			agent:  "codex",
 			fda:    boolPointer(false),
 			input:  `{"session_id":"sess_e2e","hook_event_name":"PostToolUse","tool_name":"Bash","tool_use_id":"tool-1","tool_input":{"command":"npm test"},"tool_response":{"exit_code":0},"permission_mode":"default"}`,
 			decode: hookruntime.DecodeCodexEvent,
 			want:   map[string]any{"permission_mode": "default", "full_disk_access": false},
 		},
+		{
+			name:   "opencode task identifies its delegated session",
+			agent:  "opencode",
+			input:  `{"event":"post-tool-use","sessionID":"ses_parent","tool":"task","callID":"tool-1","childSessionID":"ses_child"}`,
+			decode: hookruntime.DecodeOpenCodeEvent,
+			want:   map[string]any{"child_session_id": "opencode-ses_child"},
+		},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			event, err := test.decode([]byte(test.input), "test-agent")
+			event, err := test.decode([]byte(test.input), test.agent)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -100,6 +110,9 @@ func TestProviderMetadataReachesLedgerThroughHookTransport(t *testing.T) {
 			}
 			if len(batch.Actions) != 1 || batch.Actions[0]["id"] != result.EventID {
 				t.Fatalf("actions = %#v", batch.Actions)
+			}
+			if action := batch.Actions[0]; action["session_id"] != event.SessionID || action["tool_use_id"] != "tool-1" {
+				t.Fatalf("lost originating session or call: %#v", action)
 			}
 			contextPayload := batch.Actions[0]["context_json"].(map[string]any)
 			if got := contextPayload["hook_metadata"]; !reflect.DeepEqual(got, test.want) {

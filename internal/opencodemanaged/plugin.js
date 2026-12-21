@@ -128,8 +128,14 @@ export const Kontext = async ({ directory }) => {
       if (row && row.tools.length < 256) row.tools.push(call(part))
       const failed = state.status === "error"
       const duration = state.time?.end - state.time?.start
+      // Only Task's native result names the session for this particular call.
+      // A child may already be idle by the time its parent receives the result.
+      const child = part.tool === "task" ? state.metadata?.sessionId : undefined
+      const parent = parents.get(child)
       await send(part.sessionID, failed ? "post-tool-use-failure" : "post-tool-use", {
         ...call(part, state.input),
+        childSessionID: typeof child === "string" && child !== part.sessionID &&
+          (!parent || parent === part.sessionID) ? child : undefined,
         durationMs: Number.isSafeInteger(duration) && duration >= 0 ? duration : undefined,
         ...(failed ? { error: state.error } : { output: state.output })
       })

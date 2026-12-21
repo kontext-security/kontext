@@ -2,11 +2,16 @@ package sqlite
 
 import (
 	"encoding/json"
+	"regexp"
+	"strings"
 	"unicode/utf8"
 
 	"github.com/kontext-security/kontext/internal/guard/risk"
+	"github.com/kontext-security/kontext/internal/hook"
 	"github.com/kontext-security/kontext/internal/payloadcapture"
 )
+
+var openCodeSessionID = regexp.MustCompile(`^opencode-ses_[a-zA-Z0-9_-]{1,128}$`)
 
 // hookMetadata records only what the provider supplied. Duration is the
 // provider's execution duration, not the elapsed time between received hooks;
@@ -14,6 +19,15 @@ import (
 // absent, including on historical rows. This is evidence, not policy input.
 func hookMetadata(event risk.HookEvent, errorRedacted string) map[string]any {
 	metadata := map[string]any{}
+	// The parent session and call ID are already on this action. Validate
+	// the link here too, since local clients can bypass the plugin.
+	if event.ChildSessionID != "" && event.Agent == "opencode" && event.ToolName == "Task" &&
+		(event.HookEventName == hook.HookPostToolUse.String() ||
+			event.HookEventName == hook.HookPostToolUseFailed.String()) &&
+		strings.TrimSpace(event.ToolUseID) != "" && event.ChildSessionID != event.SessionID &&
+		openCodeSessionID.MatchString(event.SessionID) && openCodeSessionID.MatchString(event.ChildSessionID) {
+		metadata["child_session_id"] = event.ChildSessionID
+	}
 	// The ledger exporter and hosted JavaScript API use float64 JSON numbers.
 	// Omit invalid durations before hashing/signing rather than let an unsafe
 	// integer round during export and invalidate the receipt. Match the hosted

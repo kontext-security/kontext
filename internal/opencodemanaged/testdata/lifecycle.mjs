@@ -74,3 +74,29 @@ const child = readFileSync("events", "utf8").slice(offset).trim().split("\n")
 assert.deepEqual(child.map(row => [row.sessionID, row.event]), [
   ["child", "session-start"], ["child", "stop"], [sessionID, "subagent-stop"], ["child", "session-end"]
 ])
+
+// Two children can finish in any order. Only native Task metadata ties
+// the delegation to a call, even after the child has gone idle.
+await event("session.created", { info: { id: "ses_a", parentID: sessionID } })
+await event("session.created", { info: { id: "ses_b", parentID: sessionID } })
+await event("session.idle", { sessionID: "ses_b" })
+const beforeTasks = readFileSync("events", "utf8").length
+const task = (callID, sessionId, tool = "task", owner = sessionID) => event("message.part.updated", {
+  part: { type: "tool", sessionID: owner, tool, callID, state: {
+    status: "completed", input: { task_id: "ses_guess" }, output: "task_id: ses_guess",
+    metadata: { sessionId, extra: "never recorded" }
+  } }
+})
+await task("first", "ses_a")
+await task("first", "ses_a")
+await task("second", "ses_b")
+await task("unknown")
+await task("other", "ses_a", "read")
+await task("conflict", "ses_a", "task", "ses_other")
+const rawTasks = readFileSync("events", "utf8").slice(beforeTasks)
+assert(!rawTasks.includes("never recorded"))
+const tasks = rawTasks.trim().split("\n").map(line => JSON.parse(line))
+assert.deepEqual(tasks.map(t => [t.callID, t.childSessionID]), [
+  ["first", "ses_a"], ["second", "ses_b"], ["unknown", undefined],
+  ["other", undefined], ["conflict", undefined]
+])

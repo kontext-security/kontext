@@ -11,6 +11,31 @@ import (
 	"github.com/kontext-security/kontext/internal/guard/risk"
 )
 
+func TestDelegationRequiresAnOpenCodeTaskOutcome(t *testing.T) {
+	event := risk.HookEvent{
+		Agent: "opencode", ToolName: "Task", HookEventName: "PostToolUseFailure", ToolUseID: "call",
+		SessionID: "opencode-ses_parent", ChildSessionID: "opencode-ses_child",
+	}
+	if got := hookMetadata(event, "")["child_session_id"]; got != event.ChildSessionID {
+		t.Fatalf("lost delegation on failed Task: %v", got)
+	}
+	for name, change := range map[string]func(*risk.HookEvent){
+		"self":      func(e *risk.HookEvent) { e.ChildSessionID = e.SessionID },
+		"malformed": func(e *risk.HookEvent) { e.ChildSessionID = "opencode-ses_bad\ninput" },
+		"oversize":  func(e *risk.HookEvent) { e.ChildSessionID = "opencode-ses_" + strings.Repeat("x", 129) },
+		"no call":   func(e *risk.HookEvent) { e.ToolUseID = "" },
+		"pre":       func(e *risk.HookEvent) { e.HookEventName = "PreToolUse" },
+		"agent":     func(e *risk.HookEvent) { e.Agent = "claude" },
+		"tool":      func(e *risk.HookEvent) { e.ToolName = "Read" },
+	} {
+		invalid := event
+		change(&invalid)
+		if _, ok := hookMetadata(invalid, "")["child_session_id"]; ok {
+			t.Errorf("%s: unexpected delegation", name)
+		}
+	}
+}
+
 func TestSaveDecisionPreservesHookMetadata(t *testing.T) {
 	duration, zero, large := int64(4187), int64(0), int64(9007199254740993)
 	interrupted, notInterrupted := true, false

@@ -24,6 +24,7 @@ func DecodeOpenCodeEvent(input []byte, agentName string) (hook.Event, error) {
 		Output   string         `json:"output"`
 		Error    string         `json:"error"`
 		Duration *int64         `json:"durationMs"`
+		ChildID  any            `json:"childSessionID"`
 
 		Usage []hook.MessageUsage `json:"usage"`
 	}
@@ -54,6 +55,9 @@ func DecodeOpenCodeEvent(input []byte, agentName string) (hook.Event, error) {
 		e.ToolName, e.ToolInput = openCodeCall(p.Tool, p.Server, p.Args)
 		if name != hook.HookPreToolUse {
 			e.DurationMs = p.Duration
+			if child, ok := p.ChildID.(string); p.Tool == "task" && ok && child != "" && child != p.Session {
+				e.ChildSessionID = "opencode-" + child
+			}
 			if name == hook.HookPostToolUseFailed {
 				e.Error = p.Error
 			} else {

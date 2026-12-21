@@ -58,8 +58,11 @@ their source. Project permissions do not replace the reported user default.
 An idle event records a stop because the user can resume the session. Deletion
 records a session end. A child session retains its own ledger ID. When OpenCode
 reports its parent, the child's idle event also records a subagent stop on the
-parent. Prompt turns, tool calls and tool-linked model usage share the existing
-ledger and capture settings.
+parent. When OpenCode supplies the delegated session ID on a terminal Task
+result, the parent action records it as `context_json.hook_metadata.child_session_id`
+alongside the existing session and tool call IDs. Missing results leave the
+call unlinked. Prompt turns, tool calls and tool-linked model usage share the
+existing ledger and capture settings.
 The plugin buffers counters for up to 256 assistant messages per session
 and sends them on idle or deletion. Interrupted sessions can lose buffered
 usage. Token counts do not imply a known price.
