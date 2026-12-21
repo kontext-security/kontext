@@ -71,19 +71,23 @@ func TestOpenCodeInput(t *testing.T) {
 	}
 	for _, tc := range []struct{ tool, want string }{
 		{"bash", "/work"},
-		{"Bash", "/project"}, // Only the native shell field can override the project.
+		{"Bash", "/other"}, // A custom tool keeps its arguments.
 	} {
 		raw := `{
 			"event":"pre-tool-use","sessionID":"s","tool":"` + tc.tool + `","callID":"c","cwd":"/project",
 			"args":{"workdir":"/work","cwd":"/other","command":"echo hello"}
 		}`
 		e, err := DecodeOpenCodeEvent([]byte(raw), "opencode")
-		if err != nil || e.CWD != tc.want || e.ToolInput["command"] != "echo hello" {
+		if err != nil || e.CWD != "/project" || e.ToolInput["cwd"] != tc.want || e.ToolInput["command"] != "echo hello" {
 			t.Fatalf("%s: %+v %v", tc.tool, e, err)
 		}
-		if tc.tool == "bash" && e.ToolInput["cwd"] != "/work" {
-			t.Fatalf("shell: %+v", e.ToolInput)
-		}
+	}
+}
+
+func TestOpenCodeSubagentStop(t *testing.T) {
+	e, err := DecodeOpenCodeEvent([]byte(`{"event":"subagent-stop","sessionID":"parent"}`), "opencode")
+	if err != nil || e.HookName != hook.HookSubagentStop || e.SessionID != "opencode-parent" || e.HookName.CanBlock() {
+		t.Fatalf("%+v %v", e, err)
 	}
 }
 
@@ -93,7 +97,7 @@ func TestOpenCodePromptAndInvalidEvents(t *testing.T) {
 		t.Fatalf("prompt: %+v %v", e, err)
 	}
 	for _, raw := range []string{
-		`{`, `{}`, `{"event":"session-start"}`, `{"event":"subagent-stop","sessionID":"s"}`,
+		`{`, `{}`, `{"event":"session-start"}`, `{"event":"unknown","sessionID":"s"}`,
 		`{"event":"pre-tool-use","sessionID":"s","tool":"read"}`,
 		`{"event":"post-tool-use","sessionID":"s","callID":"id"}`,
 		`{"event":"stop","sessionID":"s"} {}`,

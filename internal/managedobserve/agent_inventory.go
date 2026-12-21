@@ -263,12 +263,13 @@ func (h *agentInventoryHolder) run(ctx context.Context, opts DaemonOptions, dbPa
 			if err := writeJSONBreadcrumb(AgentInventoryPath(dbPath), inv); err != nil {
 				opts.Diagnostic.Printf("write agent inventory breadcrumb: %v\n", err)
 			}
-			// The v1 inventory contract accepts OpenCode for discovery only.
-			// Keep wiring in the local doctor breadcrumb above. Sending it in
-			// either upload path would invalidate the entire batch.
-			for i := range inv.Agents {
-				if inv.Agents[i].ID == "opencode" {
-					inv.Agents[i].Wired = agentinventory.WiredUnsupported
+			// Older collectors reject an entire batch containing OpenCode
+			// wiring. Keep the doctor breadcrumb complete in either mode.
+			if !managedstream.OpenCodeExportsEnabled() {
+				for i := range inv.Agents {
+					if inv.Agents[i].ID == "opencode" {
+						inv.Agents[i].Wired = agentinventory.WiredUnsupported
+					}
 				}
 			}
 			h.mu.Lock()

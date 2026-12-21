@@ -395,7 +395,20 @@ func swapCursorSystemHooks(t *testing.T, path string) {
 	t.Cleanup(func() { cursorSystemHooksPath = previous })
 }
 
-func TestOpenCodeWiringStaysLocal(t *testing.T) {
+func TestOpenCodeWiringExport(t *testing.T) {
+	for _, tc := range []struct {
+		flag string
+		want agentinventory.Wired
+	}{{"", agentinventory.WiredUnsupported}, {"1", agentinventory.WiredNo}} {
+		t.Run(string(tc.want), func(t *testing.T) {
+			t.Setenv("KONTEXT_OPENCODE_EXPORTS", tc.flag)
+			checkOpenCodeWiringExport(t, tc.want)
+		})
+	}
+}
+
+func checkOpenCodeWiringExport(t *testing.T, want agentinventory.Wired) {
+	t.Helper()
 	hermetic.NotOnWindows(t, "ENG-1001", "OpenCode plugins aren't installed on Windows yet")
 	home := hermetic.Home(t)
 	for _, d := range agentinventory.Catalog {
@@ -427,7 +440,7 @@ func TestOpenCodeWiringStaysLocal(t *testing.T) {
 		t.Fatalf("local inventory = %+v", local)
 	}
 	remote, ok := holder.Fact()
-	if !ok || len(remote.Agents) != 1 || remote.Agents[0].ID != "opencode" || remote.Agents[0].Wired != agentinventory.WiredUnsupported {
+	if !ok || len(remote.Agents) != 1 || remote.Agents[0].ID != "opencode" || remote.Agents[0].Wired != want {
 		t.Fatalf("upload inventory = %+v", remote)
 	}
 }

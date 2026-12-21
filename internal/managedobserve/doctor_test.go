@@ -15,6 +15,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/kontext-security/kontext/internal/agentinventory"
 	"github.com/kontext-security/kontext/internal/autostart"
 	"github.com/kontext-security/kontext/internal/guard/risk"
 	sqlitestore "github.com/kontext-security/kontext/internal/guard/store/sqlite"
@@ -494,6 +495,46 @@ func TestPrintStatusHeartbeatFreshAndExportUpToDate(t *testing.T) {
 	}
 	if !strings.Contains(output, "  export: up to date (0 pending)") {
 		t.Fatalf("output = %q, want export up to date", output)
+	}
+}
+
+func TestDoctorOpenCodeDecision(t *testing.T) {
+	hermetic.NotOnWindows(t, "ENG-1001", "OpenCode plugins aren't installed on Windows yet")
+	env := newDoctorTestEnv(t)
+	env.writeDaemonStatus(t, os.Getpid(), "1.2.3")
+	var out bytes.Buffer
+	printStatus(&out, "1.2.3", env.options())
+	if strings.Contains(out.String(), "OpenCode last pre-tool decision") {
+		t.Fatal("doctor reported an undiscovered agent")
+	}
+	if err := writeJSONBreadcrumb(AgentInventoryPath(env.dbPath), agentinventory.Inventory{
+		ReportedAt: env.now.Format(time.RFC3339),
+		Agents:     []agentinventory.Agent{{ID: "opencode", Wired: agentinventory.WiredYes}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	out.Reset()
+	status, _ := printStatus(&out, "1.2.3", env.options())
+	if !status.Healthy || !strings.Contains(out.String(), "OpenCode last pre-tool decision: unknown") {
+		t.Fatalf("expected a healthy install with no runtime evidence: %s", &out)
+	}
+	if _, err := os.Stat(env.dbPath); !os.IsNotExist(err) {
+		t.Fatalf("doctor created a missing store: %v", err)
+	}
+	store, err := sqlitestore.OpenStore(env.dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	if _, err := store.SaveDecision(t.Context(), risk.HookEvent{
+		Agent: "opencode", SessionID: "opencode-test", HookEventName: "PreToolUse", ToolName: "Read", ToolUseID: "call",
+	}, risk.RiskDecision{Decision: risk.DecisionAllow}); err != nil {
+		t.Fatal(err)
+	}
+	out.Reset()
+	printStatus(&out, "1.2.3", env.options())
+	if !strings.Contains(out.String(), "OpenCode last pre-tool decision: allow at ") || !strings.Contains(out.String(), "Cedar mode disabled, verdict none") {
+		t.Fatalf("missing recorded decision: %s", &out)
 	}
 }
 

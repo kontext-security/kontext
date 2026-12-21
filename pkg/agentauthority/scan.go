@@ -21,6 +21,9 @@ type Scanner struct {
 	mu        sync.Mutex
 	cache     map[string]fileResult
 	BeginRead func() func()
+	// OpenCodeProjects returns recent working directories already observed by
+	// the local daemon. Only used during an enabled OpenCode authority scan.
+	OpenCodeProjects func(context.Context) ([]string, error)
 }
 
 func Scan(ctx context.Context, home string, env Environment, agents []AgentLocation, now time.Time) Report {
@@ -33,17 +36,17 @@ func (s *Scanner) Scan(ctx context.Context, home string, env Environment, agents
 	if s.cache == nil {
 		s.cache = make(map[string]fileResult)
 	}
-	return scanCached(ctx, home, env, agents, now, managedRoot, s.cache, s.BeginRead)
+	return s.scanCached(ctx, home, env, agents, now, managedRoot)
 }
 
 func scan(ctx context.Context, home string, env Environment, agents []AgentLocation, now time.Time, managed string) Report {
-	return scanCached(ctx, home, env, agents, now, managed, nil, nil)
+	return new(Scanner).scanCached(ctx, home, env, agents, now, managed)
 }
 
-func scanCached(ctx context.Context, home string, env Environment, agents []AgentLocation, now time.Time, managed string, cache map[string]fileResult, beginRead func() func()) Report {
+func (s *Scanner) scanCached(ctx context.Context, home string, env Environment, agents []AgentLocation, now time.Time, managed string) Report {
 	// Read only the fixed configuration roots; never add paths found in content.
 	r := Report{SchemaVersion: "authority/v1", ScannedAt: now.UTC().Format(time.RFC3339), Agents: make([]Agent, 0, len(agents)), Environment: env, Credentials: []Credential{}, Coverage: Coverage{UnknownFormat: []string{}, Errors: []string{}}}
-	g := guard{ctx: ctx, home: filepath.Clean(home), managed: managed, roots: allowedRoots(home, managed), report: &r, cache: cache, beginRead: beginRead, seen: map[string]bool{}}
+	g := guard{ctx: ctx, home: filepath.Clean(home), managed: managed, roots: allowedRoots(home, managed), report: &r, cache: s.cache, beginRead: s.BeginRead, seen: map[string]bool{}}
 	// Environment overrides authorize exact config files only within home.
 	clineData := filepath.Join(home, ".cline/data")
 	if dir := strings.TrimSpace(os.Getenv("CLINE_DIR")); dir != "" {
@@ -139,23 +142,8 @@ func scanCached(ctx context.Context, home string, env Environment, agents []Agen
 			g.use(id, "mcp")
 			g.generic(a, filepath.Join(base, "settings.json"), "amp.mcpServers")
 		case "opencode":
-			g.use(id, "mcp", "permissions")
-			dir := strings.TrimSpace(os.Getenv("OPENCODE_CONFIG_DIR"))
-			if dir != "" {
-				base = configPath(home, dir)
-			}
-			// XDG only authorizes the location selected by discovery.
-			xdg := os.Getenv("XDG_CONFIG_HOME")
-			discoveredXDG := filepath.IsAbs(xdg) && base == filepath.Join(xdg, "opencode")
-			files := []string{"opencode.json", "opencode.jsonc"}
-			roots := g.roots
-			if (dir != "" || discoveredXDG) && within(home, base) {
-				for _, file := range files {
-					g.roots = append(g.roots, filepath.Join(base, file))
-				}
-			}
-			g.layeredPermissions(a, base, files, readers.OpenCode)
-			g.roots = roots
+			g.use(id, "mcp", "permissions", "plugins")
+			g.openCode(a, base, location.Absent, s.OpenCodeProjects)
 		case "openclaw":
 			// The canonical filename wins over the legacy Clawdbot filename.
 			g.use(id, "mcp", "plugins", "permissions")
@@ -261,9 +249,9 @@ func scanCached(ctx context.Context, home string, env Environment, agents []Agen
 	if ctx.Err() != nil {
 		r.Truncated = true
 	}
-	for path := range cache {
+	for path := range s.cache {
 		if !g.seen[path] {
-			delete(cache, path)
+			delete(s.cache, path)
 		}
 	}
 	trimmed := r.Seal()
@@ -340,6 +328,9 @@ func (g *guard) servers(a *Agent, entries map[string]readers.MCP, source, scope 
 			continue
 		}
 		server := MCPServer{Name: name, Args: []string{}, Source: safe(g.source(source), 1024), Scope: scope, Project: project}
+		if project != nil {
+			server.Source = "<project>/" + filepath.Base(source)
+		}
 		if entry.Command != "" {
 			server.Transport = pointer("stdio")
 			server.Command = pointer(safe(filepath.Base(entry.Command), 128))
@@ -709,14 +700,23 @@ func (g *guard) plugins(a *Agent, base string, enabled map[string]bool) {
 	}
 }
 
-// Merge by raw server name before redaction. Do not mutate cached parser results.
 func (g *guard) layeredPermissions(a *Agent, base string, files []string, parse func([]byte) (readers.PermissionConfig, error)) {
-	configs := make([]readers.PermissionConfig, len(files))
-	owners := map[string]int{}
+	paths := make([]string, len(files))
 	for i, file := range files {
-		if c, ok := readConfig(g, a.ID, filepath.Join(base, file), parse); ok {
+		paths[i] = filepath.Join(base, file)
+	}
+	g.permissionLayers(a, paths, nil, parse)
+}
+
+// Merge by raw server name before redaction. Do not mutate cached parser results.
+// A project override describes that project only, not the global default.
+func (g *guard) permissionLayers(a *Agent, paths []string, project *string, parse func([]byte) (readers.PermissionConfig, error)) []readers.PermissionConfig {
+	configs := make([]readers.PermissionConfig, len(paths))
+	owners := map[string]int{}
+	for i, path := range paths {
+		if c, ok := readConfig(g, a.ID, path, parse); ok {
 			configs[i] = c
-			if c.DefaultMode != "" {
+			if project == nil && c.DefaultMode != "" {
 				a.Permissions.DefaultMode = pointer(safe(c.DefaultMode, 128))
 			}
 			for name := range c.MCPServers {
@@ -731,8 +731,13 @@ func (g *guard) layeredPermissions(a *Agent, base string, files []string, parse 
 				entries[name] = server
 			}
 		}
-		g.servers(a, entries, filepath.Join(base, files[i]), "user", nil)
+		if project == nil {
+			g.servers(a, entries, paths[i], "user", nil)
+		} else {
+			g.servers(a, entries, paths[i], "project", project)
+		}
 	}
+	return configs
 }
 
 func (g *guard) catalogPlugins(a *Agent, root, manifest string, parse func([]byte) (string, error), states map[string]bool, defaultEnabled bool) {

@@ -19,17 +19,22 @@ await start
 const input = { sessionID, callID: "call_1", tool: "local_fixture_read_issue" }
 const args = { issue: 1 }
 await assert.rejects(hooks["tool.execute.before"](input, { args }), /test policy/)
-const part = { ...input, type: "tool", id: "p1",
+const part = { ...input, type: "tool", id: "p1", messageID: "m1",
   state: { status: "error", error: "test policy", input: args, time: { start: 5, end: 9 } } }
 await Promise.all([
   event("message.part.updated", { part }),
   event("message.part.updated", { part }),
 ])
+const info = { id: "m1", role: "assistant", sessionID, modelID: "test-model", time: { created: 4, completed: 9 },
+  tokens: { input: 5, output: 2, reasoning: 1, cache: { write: 0, read: 3 } }, metadata: "never recorded" }
+await event("message.updated", { info })
+await event("message.updated", { info })
 const second = { ...input, callID: "call_2" }
 await hooks["tool.execute.before"](second, { args })
 await Promise.all([
-  event("message.part.updated", { part: { ...part, id: "p2", callID: "call_2",
+  event("message.part.updated", { part: { ...part, id: "p2", callID: "call_2", messageID: "m2",
     state: { status: "completed", input: args, output: "ok" } } }),
+  event("message.updated", { info: { ...info, id: "m2" } }),
   event("session.idle", { sessionID })
 ])
 // Both names flatten to the same prefix. Never guess which server won.
@@ -51,5 +56,21 @@ assert.deepEqual(rows[4].args, args)
 assert.equal(rows[5].output, "ok")
 assert.equal(rows[5].server, "local_fixture")
 assert.equal(rows[6].server, undefined)
+assert.deepEqual(rows[6].usage.map(row => row.id), ["m1", "m2"])
+assert.deepEqual(rows[6].usage[0], {
+  id: "m1", model: "test-model", created: 4, input: 5, output: 2, reasoning: 1, cacheWrite: 0, cacheRead: 3,
+  tools: [{ tool: input.tool, callID: "call_1", server: "local_fixture" }]
+})
+assert.equal(rows[6].usage[1].tools[0].callID, "call_2")
 // A hook process failure must leave native permissions in charge.
 await hooks["tool.execute.before"]({ ...input, callID: "call_3" }, { args })
+
+const offset = readFileSync("events", "utf8").length
+await event("session.created", { info: { id: "child", parentID: sessionID } })
+await event("session.idle", { sessionID: "child" })
+await event("session.deleted", { info: { id: "child" } })
+const child = readFileSync("events", "utf8").slice(offset).trim().split("\n")
+  .map(line => JSON.parse(line))
+assert.deepEqual(child.map(row => [row.sessionID, row.event]), [
+  ["child", "session-start"], ["child", "stop"], [sessionID, "subagent-stop"], ["child", "session-end"]
+])

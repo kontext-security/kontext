@@ -290,7 +290,7 @@ it receives, which events can block, and how each integration is installed.
 | **Claude Cowork** | Claude Code-compatible session and tool events | Pre-tool-use | Configure the hook inside the Cowork environment |
 | **Cursor** | Session lifecycle, prompt submission (IDE only), pre-tool-use, successful and failed post-tool-use, stop | Pre-tool-use | Installed by `kontext setup` |
 | **Antigravity** | Session start, prompt submission, pre-tool-use, successful and failed post-tool-use, stop | Pre-tool-use | Installed by `kontext setup` |
-| **OpenCode v1** | Session creation, prompt, tool request and outcome, idle, deletion | Pre-tool-use | Per-user plugin, loaded on next OpenCode start |
+| **OpenCode v1** | Session creation, prompt, tool request and outcome, idle, subagent stop, deletion | Pre-tool-use | Per-user plugin, loaded on next OpenCode start |
 
 See the [agent support matrix](docs/coverage.md) for exact behavior, deployment
 scope, and known gaps. It is the authoritative source for enforcement coverage.

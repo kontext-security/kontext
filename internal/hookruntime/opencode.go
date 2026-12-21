@@ -24,6 +24,8 @@ func DecodeOpenCodeEvent(input []byte, agentName string) (hook.Event, error) {
 		Output   string         `json:"output"`
 		Error    string         `json:"error"`
 		Duration *int64         `json:"durationMs"`
+
+		Usage []hook.MessageUsage `json:"usage"`
 	}
 	if err := decodeUseNumber(input, &p); err != nil {
 		return hook.Event{}, fmt.Errorf("opencode: decode hook input: %w", err)
@@ -34,7 +36,14 @@ func DecodeOpenCodeEvent(input []byte, agentName string) (hook.Event, error) {
 	}
 	e := hook.Event{SessionID: "opencode-" + p.Session, Agent: agentName, HookName: name, CWD: p.CWD, Model: p.Model}
 	switch name {
-	case hook.HookSessionStart, hook.HookStop, hook.HookSessionEnd:
+	case hook.HookSessionStart, hook.HookSubagentStop:
+	case hook.HookStop, hook.HookSessionEnd:
+		e.Usage = p.Usage
+		for _, message := range e.Usage {
+			for i, tool := range message.Tools {
+				message.Tools[i].Name, _ = openCodeCall(tool.Name, tool.Server, nil)
+			}
+		}
 	case hook.HookUserPromptSubmit:
 		e.ToolInput = map[string]any{"prompt": p.Prompt}
 	case hook.HookPreToolUse, hook.HookPostToolUse, hook.HookPostToolUseFailed:
@@ -43,11 +52,6 @@ func DecodeOpenCodeEvent(input []byte, agentName string) (hook.Event, error) {
 		}
 		e.ToolUseID = p.ID
 		e.ToolName, e.ToolInput = openCodeCall(p.Tool, p.Server, p.Args)
-		if p.Tool == "bash" {
-			if wd, _ := e.ToolInput["cwd"].(string); wd != "" {
-				e.CWD = wd
-			}
-		}
 		if name != hook.HookPreToolUse {
 			e.DurationMs = p.Duration
 			if name == hook.HookPostToolUseFailed {
@@ -91,6 +95,7 @@ func openCodeCall(name, server string, args map[string]any) (string, map[string]
 	}
 	switch name {
 	case "bash":
+		// A shell override applies to this command, not the project session.
 		rename("workdir", "cwd")
 	case "read", "write", "edit", "multiedit":
 		rename("filePath", "file_path")

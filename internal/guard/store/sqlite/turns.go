@@ -177,8 +177,14 @@ func (s *Store) TurnsForSession(ctx context.Context, sessionID string) ([]modelu
 // ledger, oldest first. Turns that started in the same instant, as a coarse
 // clock gives them, keep their session's sequence.
 func (s *Store) PendingTurns(ctx context.Context, limit int) ([]TurnRecord, error) {
+	return s.PendingTurnsForExport(ctx, limit, true)
+}
+
+// PendingTurnsForExport applies wire compatibility before LIMIT. Even a
+// full batch of withheld rows must never starve another agent's upload.
+func (s *Store) PendingTurnsForExport(ctx context.Context, limit int, includeOpenCode bool) ([]TurnRecord, error) {
 	rows, err := s.db.QueryContext(ctx, `select id, session_id, sequence, agent, started_at, source, prompt_mode, prompt_text, prompt_chars, prompt_sha256, prompt_truncated
- from turns where exported = 0 order by started_at, sequence, id limit ?`, limit)
+ from turns where exported = 0 and (? or agent <> 'opencode') order by started_at, sequence, id limit ?`, includeOpenCode, limit)
 	if err != nil {
 		return nil, err
 	}

@@ -107,6 +107,30 @@ type Event struct {
 	// Model is the model the agent's hook input names for the event, where
 	// it names one (Codex does).
 	Model string
+	// Usage contains only model counters and tool references. It stays off
+	// the policy, risk and action payloads, just like local transcript paths.
+	Usage []MessageUsage
+}
+
+// MessageUsage is a completed model response reported by a native hook.
+// The daemon supplies its session and turn. Counts exclude their cache and
+// reasoning buckets. A missing count means unknown, not zero.
+type MessageUsage struct {
+	ID         string      `json:"id"`
+	Model      string      `json:"model"`
+	Created    int64       `json:"created"` // Unix milliseconds
+	Input      *int64      `json:"input"`
+	Output     *int64      `json:"output"`
+	Reasoning  *int64      `json:"reasoning"`
+	CacheRead  *int64      `json:"cacheRead"`
+	CacheWrite *int64      `json:"cacheWrite"`
+	Tools      []UsageTool `json:"tools,omitempty"`
+}
+
+type UsageTool struct {
+	ID     string `json:"callID"`
+	Name   string `json:"tool"`
+	Server string `json:"server,omitempty"`
 }
 
 type Result struct {

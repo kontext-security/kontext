@@ -4,13 +4,18 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
+	"fmt"
 	"slices"
 	"strings"
 	"testing"
+	"time"
 	"unicode/utf8"
 
 	"github.com/kontext-security/kontext/internal/guard/risk"
 	"github.com/kontext-security/kontext/internal/guard/store/sqlite"
+	"github.com/kontext-security/kontext/internal/hookruntime"
+	"github.com/kontext-security/kontext/internal/localruntime"
 	"github.com/kontext-security/kontext/internal/payloadcapture"
 )
 
@@ -461,5 +466,73 @@ func TestHarnessMessagesMintNoTurn(t *testing.T) {
 	}
 	if len(prompts) != 7 || perTurn[turns[0].ID] != 6 || perTurn[turns[1].ID] != 1 {
 		t.Fatalf("prompt rows per turn = %v, want 6 on %s and 1 on %s (all: %v)", perTurn, turns[0].ID, turns[1].ID, prompts)
+	}
+}
+
+// Exercise the native payload, CLI-to-daemon wire and existing turn/usage
+// stores together. The agent cannot assign the session or turn on a counter.
+func TestOpenCodeUsageFollowsMintedTurn(t *testing.T) {
+	ctx := t.Context()
+	store, err := sqlite.OpenStore(t.TempDir() + "/guard.db")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	h := newTurnHarness(t, store)
+	send := func(input string) {
+		t.Helper()
+		event, err := hookruntime.DecodeOpenCodeEvent([]byte(input), "opencode")
+		if err != nil {
+			t.Fatal(err)
+		}
+		req, err := localruntime.EvaluateRequestFromEvent(event)
+		if err != nil {
+			t.Fatal(err)
+		}
+		body, err := json.Marshal(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var received localruntime.EvaluateRequest
+		if err := json.Unmarshal(body, &received); err != nil {
+			t.Fatal(err)
+		}
+		decoded, err := localruntime.EventFromEvaluateRequest("", "", &received)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := h.server.core.ProcessHook(ctx, decoded); err != nil {
+			t.Fatal(err)
+		}
+		h.runJobs()
+	}
+	send(`{"event":"user-prompt-submit","sessionID":"s","prompt":"read the project"}`)
+	send(`{"event":"pre-tool-use","sessionID":"s","tool":"read","callID":"c","args":{"filePath":"example.txt"}}`)
+	at := time.Now().Add(time.Second).UnixMilli()
+	stop := fmt.Sprintf(`{"event":"stop","sessionID":"s","usage":[
+		{"id":"a","session_id":"other","turn_id":"other","model":"test-model","created":%d,
+		 "input":100,"cacheRead":20,"cacheWrite":0,"output":11,"reasoning":4,"tools":[{"tool":"read","callID":"c"}]},
+		{"id":"b","model":"test-model","created":%d,"output":3}
+	]}`, at, at+100)
+	send(stop)
+	send(stop)
+	turns, err := store.PendingTurns(ctx, 10)
+	if err != nil || len(turns) != 1 || turns[0].Agent != "opencode" || turns[0].Prompt.Text != nil {
+		t.Fatalf("turns=%+v err=%v", turns, err)
+	}
+	rows, err := store.PendingToolUsage(ctx, 10)
+	if err != nil || len(rows) != 2 {
+		t.Fatalf("rows=%+v err=%v", rows, err)
+	}
+	for _, row := range rows {
+		if row.Agent != "opencode" || row.SessionID != "opencode-s" || row.TurnID != turns[0].ID || len(row.Tools) != 1 || row.Tools[0].Name != "Read" {
+			t.Fatalf("usage identity = %+v", row)
+		}
+	}
+	counts := rows[0].Tokens
+	if !slices.Equal(rows[0].ToolUseIDs, []string{"c"}) || !slices.Equal(rows[1].ConsumedToolUseIDs, []string{"c"}) ||
+		counts.InputUncached == nil || *counts.InputUncached != 100 || counts.InputCacheRead == nil || *counts.InputCacheRead != 20 ||
+		counts.Output == nil || *counts.Output != 15 || counts.Thinking == nil || *counts.Thinking != 4 {
+		t.Fatalf("usage = %+v", rows)
 	}
 }

@@ -23,8 +23,27 @@ function invoke(payload) {
 export const Kontext = async ({ directory }) => {
   let servers = []
   const models = new Map()
+  const parents = new Map()
   const pending = new Map()
   const finished = new Set()
+  const usage = new Map()
+
+  // Tool parts and the completed assistant message arrive separately. Join
+  // by message ID and send counters on the existing idle hook. Retain no
+  // prompts, arguments, response text or provider metadata in this buffer.
+  function response(sessionID, id) {
+    if (!sessionID || !id) return
+    if (!usage.has(sessionID)) {
+      if (usage.size >= 128) usage.delete(usage.keys().next().value)
+      usage.set(sessionID, new Map())
+    }
+    const rows = usage.get(sessionID)
+    if (!rows.has(id)) {
+      if (rows.size >= 256) rows.delete(rows.keys().next().value)
+      rows.set(id, { id, tools: [] })
+    }
+    return rows.get(id)
+  }
 
   // OpenCode publishes lifecycle events without waiting for listeners.
   // Keep the prompt ahead of its tools, and stop behind the last outcome.
@@ -68,11 +87,33 @@ export const Kontext = async ({ directory }) => {
     },
     event: async ({ event: { type, properties } }) => {
       const { info, part, sessionID } = properties ?? {}
+      // Children have their own sessions. Report their stop to the parent
+      // only when OpenCode supplied the relationship for this session.
+      if ((type === "session.created" || type === "session.updated") &&
+          info?.id && info.parentID && info.id !== info.parentID) {
+        parents.set(info.id, info.parentID)
+        if (parents.size > 4096) parents.delete(parents.keys().next().value)
+      }
       if (type === "session.created") await send(info?.id, "session-start")
+      if (type === "message.updated" && info?.role === "assistant" && info.time?.completed && info.tokens) {
+        const row = response(info.sessionID, info.id)
+        const { input, output, reasoning, cache } = info.tokens
+        if (row) Object.assign(row, {
+          model: info.modelID, created: info.time.created, input, output, reasoning,
+          cacheRead: cache?.read, cacheWrite: cache?.write
+        })
+      }
       if (type === "session.idle" || type === "session.deleted") {
         const id = sessionID ?? info?.id
-        await send(id, type === "session.idle" ? "stop" : "session-end")
+        const rows = usage.get(id)
+        usage.delete(id)
+        const stop = send(id, type === "session.idle" ? "stop" : "session-end",
+          rows ? { usage: Array.from(rows.values()) } : {})
         models.delete(id)
+        const parent = parents.get(id)
+        if (type === "session.deleted") parents.delete(id)
+        await stop
+        if (parent && type === "session.idle") await send(parent, "subagent-stop")
       }
       // The after hook never runs for failures. The terminal tool part covers
       // both outcomes, including a rejected call. Ignore repeated updates.
@@ -83,6 +124,8 @@ export const Kontext = async ({ directory }) => {
       if (finished.has(key)) return
       finished.add(key)
       if (finished.size > 4096) finished.delete(finished.values().next().value)
+      const row = response(part.sessionID, part.messageID)
+      if (row && row.tools.length < 256) row.tools.push(call(part))
       const failed = state.status === "error"
       const duration = state.time?.end - state.time?.start
       await send(part.sessionID, failed ? "post-tool-use-failure" : "post-tool-use", {
