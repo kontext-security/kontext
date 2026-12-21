@@ -36,6 +36,7 @@ import (
 	_ "github.com/kontext-security/kontext/internal/agent/codex"
 	_ "github.com/kontext-security/kontext/internal/agent/cowork"
 	_ "github.com/kontext-security/kontext/internal/agent/cursor"
+	_ "github.com/kontext-security/kontext/internal/agent/opencode"
 )
 
 var version = "dev"

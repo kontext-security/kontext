@@ -23,6 +23,7 @@ import (
 	"github.com/kontext-security/kontext/internal/installation"
 	"github.com/kontext-security/kontext/internal/managedconfig"
 	"github.com/kontext-security/kontext/internal/managedobserve"
+	"github.com/kontext-security/kontext/internal/opencodemanaged"
 )
 
 type execCall struct {
@@ -54,6 +55,7 @@ func newHarnessOnAnyOS(t *testing.T) *harness {
 	t.Helper()
 	h := &harness{t: t, home: t.TempDir(), keychain: map[string]string{}}
 	hermetic.SetHome(t, h.home)
+	t.Setenv("XDG_CONFIG_HOME", "")
 	t.Setenv("CODEX_HOME", "")
 	overrideVar(t, &agentWiring, func() map[string]func() agentinventory.Wired {
 		return managedobserve.AgentWiringWithCodexPaths(codexmanaged.InstallationPaths{
@@ -217,6 +219,24 @@ func TestRunSkipsHooksForAbsentAgents(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(h.home, ".codex", "hooks.json")); err != nil {
 		t.Fatalf("present agents must install: %v", err)
+	}
+}
+
+func TestSetupPreservesForeignOpenCodePlugin(t *testing.T) {
+	h := newHarness(t)
+	path := filepath.Join(h.home, ".config", "opencode", "plugins", "kontext.js")
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte("my own plugin"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	err := Run(context.Background(), Options{Stdout: &h.out, Stderr: &h.errOut})
+	if err == nil || !strings.Contains(err.Error(), "check OpenCode plugin") {
+		t.Fatalf("unexpected preflight result: %v", err)
+	}
+	if data, err := os.ReadFile(path); err != nil || string(data) != "my own plugin" || len(h.keychain) != 0 {
+		t.Fatalf("preflight changed state: %v", err)
 	}
 }
 
@@ -852,6 +872,10 @@ func TestUninstallReversesSetupKeepingIdentity(t *testing.T) {
 	if err := Run(context.Background(), h.options("tok-123", server)); err != nil {
 		t.Fatal(err)
 	}
+	plugin := opencodemanaged.UserHooksPath(h.home)
+	if _, err := os.Stat(plugin); err != nil {
+		t.Fatalf("self-serve OpenCode plugin missing after setup: %v", err)
+	}
 
 	// A legacy user hook installed before the cutover is removed, foreign hooks survive.
 	settingsPath := filepath.Join(h.home, ".claude", "settings.json")
@@ -902,6 +926,9 @@ func TestUninstallReversesSetupKeepingIdentity(t *testing.T) {
 	}
 	if _, err := os.Stat(managedSettingsPath); !os.IsNotExist(err) {
 		t.Fatal("managed settings not removed")
+	}
+	if _, err := os.Stat(plugin); !os.IsNotExist(err) {
+		t.Fatalf("self-serve OpenCode plugin not removed: %v", err)
 	}
 	// Identity kept for endpoint continuity.
 	if _, err := installation.LoadFile(installation.UserPath()); err != nil {
@@ -961,6 +988,17 @@ func TestUninstallWarnsAndContinuesWhenCodexHooksMalformed(t *testing.T) {
 
 func TestUninstallKeepsManagedHooksWhenOrganizationManaged(t *testing.T) {
 	h := newHarness(t)
+	plugin := opencodemanaged.UserHooksPath(h.home)
+	before, err := opencodemanaged.Template(claudemanaged.DefaultKontextBinary)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Dir(plugin), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(plugin, before, 0o600); err != nil {
+		t.Fatal(err)
+	}
 	if err := os.MkdirAll(filepath.Dir(systemConfigPath), 0o755); err != nil {
 		t.Fatal(err)
 	}
@@ -995,6 +1033,9 @@ func TestUninstallKeepsManagedHooksWhenOrganizationManaged(t *testing.T) {
 
 	if _, err := os.Stat(managedSettingsPath); err != nil {
 		t.Fatalf("managed settings removed with organization config present: %v", err)
+	}
+	if after, err := os.ReadFile(plugin); err != nil || !bytes.Equal(after, before) {
+		t.Fatalf("organization-managed OpenCode plugin removed or changed: %v", err)
 	}
 	for _, want := range []string{
 		"Organization-managed install detected",

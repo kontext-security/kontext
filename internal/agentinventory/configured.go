@@ -15,6 +15,7 @@ import (
 	"github.com/kontext-security/kontext/internal/claudemanaged"
 	"github.com/kontext-security/kontext/internal/codexmanaged"
 	"github.com/kontext-security/kontext/internal/cursormanaged"
+	"github.com/kontext-security/kontext/internal/opencodemanaged"
 	"github.com/kontext-security/kontext/internal/privacyfolder"
 	"github.com/kontext-security/kontext/pkg/agentauthority"
 )
@@ -38,7 +39,8 @@ var kontextHookFiles = map[string]map[string]func([]byte) bool{
 		"hooks.json":  func(raw []byte) bool { return onlyHooks(raw, codexmanaged.RemoveManagedHooks) },
 		"config.toml": onlyCodexFeature,
 	},
-	"cursor": {"hooks.json": func(raw []byte) bool { return onlyHooks(raw, cursormanaged.RemoveManagedHooks) }},
+	"cursor":   {"hooks.json": func(raw []byte) bool { return onlyHooks(raw, cursormanaged.RemoveManagedHooks) }},
+	"opencode": {filepath.Join("plugins", "kontext.js"): opencodemanaged.IsManaged},
 	"antigravity": {"hooks.json": func(raw []byte) bool {
 		return onlyHooks(raw, func(settings map[string]any) error {
 			antigravitymanaged.RemoveManagedHooks(settings)

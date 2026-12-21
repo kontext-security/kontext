@@ -35,7 +35,7 @@ func TestAbsent(t *testing.T) {
 		home := t.TempDir()
 		t.Setenv("CODEX_HOME", "")
 		installAllHooks(t, home)
-		for _, id := range []string{"cursor", "codex", "claude_code", "antigravity"} {
+		for _, id := range []string{"cursor", "codex", "claude_code", "antigravity", "opencode"} {
 			if !absent(home, id) {
 				t.Fatalf("%s: Kontext's files must not count as the agent", id)
 			}

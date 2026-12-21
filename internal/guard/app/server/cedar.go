@@ -400,7 +400,8 @@ func resolveTool(event risk.HookEvent, legacyUnknown bool) (string, []cedareval.
 	// A claude.ai connector's URL in the Claude Code CLI comes from Claude
 	// Desktop's cached connector list, and a Desktop connector's name can
 	// come from the last authority scan; either can predate a change to the
-	// connector. The call is judged as the URL or name says, also within that
+	// connector. OpenCode can also load a different configuration from the
+	// daemon. The call is judged as the URL or name says, also within that
 	// catalog by its tool name, and also as it reads without the cached entry;
 	// Cedar denies when any reading is denied, so a stale entry cannot drop a
 	// match.
@@ -508,6 +509,8 @@ func cedarInputsV2(principal cedareval.EvaluationPrincipal, event risk.HookEvent
 		agentID = cedareval.AgentCursorV2
 	case "antigravity", cedareval.AgentAntigravityV2:
 		agentID = cedareval.AgentAntigravityV2
+	case "opencode", cedareval.AgentOpenCodeV2:
+		agentID = cedareval.AgentOpenCodeV2
 	}
 	base := cedareval.ToolUseInputV2{
 		Version:    cedareval.RequestContractVersionV2,

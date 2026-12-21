@@ -7,6 +7,8 @@ import (
 	"fmt"
 	"io"
 	"net"
+
+	"github.com/kontext-security/kontext/internal/hook"
 )
 
 type EvaluateRequest struct {
@@ -29,6 +31,9 @@ type EvaluateRequest struct {
 	IsInterrupt         *bool           `json:"is_interrupt,omitempty"`
 	UserRequest         string          `json:"user_request,omitempty"`
 	ToolSchemas         json.RawMessage `json:"available_tool_schemas,omitempty"`
+	// Usage is native, tool-linked model metadata. Keep it separate from
+	// user-controlled tool arguments and results.
+	Usage []hook.MessageUsage `json:"usage,omitempty"`
 	// CodexProxy is a CodexProxyRequestType request's question, as the Codex
 	// proxy encodes it.
 	CodexProxy json.RawMessage `json:"codex_proxy,omitempty"`

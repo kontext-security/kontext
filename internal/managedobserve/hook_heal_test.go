@@ -18,12 +18,13 @@ import (
 	"github.com/kontext-security/kontext/internal/hermetic"
 	"github.com/kontext-security/kontext/internal/hookinstall"
 	"github.com/kontext-security/kontext/internal/managedconfig"
+	"github.com/kontext-security/kontext/internal/opencodemanaged"
 )
 
 var managedConfigJSON = []byte(`{"version":"managed-install-v1","cloud_url":"https://api.kontext.dev","mode":"observe","agent":"claude","credentials":{"install_token_ref":"env:KONTEXT_INSTALL_TOKEN"}}`)
 
 // On an organization-managed Mac the daemon writes the hooks of an agent that
-// reads no machine-wide file (Antigravity), naming the package's binary, and
+// uses per-user hooks (Antigravity and OpenCode), naming the package's binary, and
 // never a user copy of Claude Code, Codex or Cursor hooks: the package's
 // machine-wide files run those, and a second set would run every hook twice.
 // The inventory then reports the agent wired.
@@ -41,7 +42,7 @@ func TestManagedHealerWiresPerUserAgentsOnly(t *testing.T) {
 		}
 	}
 	// Every agent is present: each has a config file of its own.
-	for _, file := range []string{".claude/state.json", ".codex/state.json", ".cursor/mcp.json", ".gemini/antigravity/state.json"} {
+	for _, file := range []string{".claude/state.json", ".codex/state.json", ".cursor/mcp.json", ".gemini/antigravity/state.json", ".config/opencode/opencode.json"} {
 		if err := os.MkdirAll(filepath.Dir(filepath.Join(home, file)), 0o700); err != nil {
 			t.Fatal(err)
 		}
@@ -95,6 +96,16 @@ func TestManagedHealerWiresPerUserAgentsOnly(t *testing.T) {
 	if wired := antigravityWired(); wired != agentinventory.WiredYes {
 		t.Fatalf("inventory reports Antigravity %q", wired)
 	}
+	plugin := opencodemanaged.UserHooksPath(home)
+	if wired := openCodeWired(); wired != agentinventory.WiredYes {
+		t.Fatalf("inventory reports OpenCode %q", wired)
+	}
+	if err := os.Remove(plugin); err != nil {
+		t.Fatal(err)
+	}
+	if !heal(false) || openCodeWired() != agentinventory.WiredYes {
+		t.Fatal("the daemon did not restore the missing OpenCode plugin")
+	}
 	if heal(false) {
 		t.Fatal("a second pass changed a complete file")
 	}
@@ -136,6 +147,9 @@ func TestManagedHealerWiresPerUserAgentsOnly(t *testing.T) {
 	}
 	if !heal(false) {
 		t.Fatal("the daemon left its hook after the package's hooks were removed")
+	}
+	if _, err := os.Lstat(plugin); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("OpenCode plugin after removal: %v", err)
 	}
 	if left, err := os.ReadFile(hooks); err != nil || strings.Contains(string(left), `"kontext"`) || !strings.Contains(string(left), "other-tool") {
 		t.Fatalf("after removal: %s %v", left, err)
@@ -270,6 +284,8 @@ func TestManagedDaemonRemovesItsHooksAsItStops(t *testing.T) {
 	hermetic.SetHome(t, home)
 	t.Setenv("CLAUDE_CONFIG_DIR", "")
 	t.Setenv("CODEX_HOME", "")
+	t.Setenv("XDG_CONFIG_HOME", "")
+	t.Setenv("OPENCODE_CONFIG_DIR", "")
 	state := filepath.Join(home, ".gemini", "antigravity", "state.json")
 	if err := os.MkdirAll(filepath.Dir(state), 0o700); err != nil {
 		t.Fatal(err)

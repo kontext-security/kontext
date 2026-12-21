@@ -227,8 +227,8 @@ func TestPerUserRemovalKeepsOtherEntries(t *testing.T) {
 		installed := read(t, path)
 		// RemoveIf sees the bytes the removal plans with, and can keep them.
 		keep := o
-		keep.RemoveIf = func(_ File, content []byte) bool {
-			if string(content) != installed {
+		keep.RemoveIf = func(file File, content []byte) bool {
+			if string(content) != read(t, file.Path) {
 				t.Errorf("RemoveIf saw other bytes than the file's")
 			}
 			return false
@@ -263,8 +263,8 @@ func TestDoctorManagedPerUserHooks(t *testing.T) {
 	if !diagnose(&out, System, defs, present, userConfig, "") {
 		t.Fatalf("complete managed install is unhealthy:\n%s", &out)
 	}
-	if !strings.Contains(out.String(), "Antigravity hooks: installed (") {
-		t.Fatalf("doctor does not report Antigravity:\n%s", &out)
+	if !strings.Contains(out.String(), "Antigravity hooks: installed (") || !strings.Contains(out.String(), "OpenCode hooks: installed (") {
+		t.Fatalf("doctor did not report both per-user agents:\n%s", &out)
 	}
 	var perUser File
 	for _, d := range defs {
@@ -299,7 +299,7 @@ func TestDoctorManagedPerUserHooks(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, d := range noHome {
-		if d.Agent != "antigravity" {
+		if d.Agent != "antigravity" && d.Agent != "opencode" {
 			continue
 		}
 		out.Reset()

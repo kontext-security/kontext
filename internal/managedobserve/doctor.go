@@ -437,6 +437,7 @@ func printStatus(out io.Writer, installedVersion string, opts doctorOptions) (st
 		}
 	}
 
+	printOpenCodeDecision(out, report.Agents, opts.DBPath)
 	report.Inventory = printInventoryHealth(out, managedstream.InventoryStatePath(managedstream.DefaultStatePathForDB(opts.DBPath)), opts.Now())
 
 	// Self-serve installs have a user LaunchAgent; MDM installs manage theirs
@@ -796,6 +797,29 @@ func printAgentInventory(out io.Writer, inv *agentinventory.Inventory, now time.
 		incomplete = " (incomplete)"
 	}
 	fmt.Fprintf(out, "  agents: %s — scanned %s ago%s\n", summary, doctorDuration(age), incomplete)
+}
+
+// A past decision is evidence of a hook reaching the daemon. It cannot
+// establish whether a running OpenCode instance has loaded the plugin.
+func printOpenCodeDecision(out io.Writer, inv *agentinventory.Inventory, dbPath string) {
+	if inv == nil || runtimeGOOS == "windows" || out == io.Discard {
+		return
+	}
+	for _, agent := range inv.Agents {
+		if agent.ID != "opencode" {
+			continue
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 250*time.Millisecond)
+		defer cancel()
+		d, err := sqlite.LastOpenCodeDecision(ctx, dbPath)
+		if err != nil {
+			fmt.Fprintln(out, "  OpenCode last pre-tool decision: unknown")
+			return
+		}
+		fmt.Fprintf(out, "  OpenCode last pre-tool decision: %s at %s (Cedar mode %s, verdict %s)\n",
+			d.Result, d.At.UTC().Format(time.RFC3339), d.AppliedMode, d.CedarAction)
+		return
+	}
 }
 
 // printInventoryHealth only reports; it warns about nothing and never touches

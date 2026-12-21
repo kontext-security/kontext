@@ -45,10 +45,27 @@ type ToolUsageRecord struct {
 	Revision int64  `json:"revision"`
 }
 
-// TrackToolTranscript only registers local metadata. Transcript I/O is done by
-// the stream worker, outside the policy decision/acknowledgement path.
+// TrackToolTranscript records local metadata outside the decision path.
+// Transcript I/O is deferred to the stream worker. OpenCode supplies native
+// counters instead, delivered with its non-blocking stop or end event.
 func (s *Store) TrackToolTranscript(ctx context.Context, event hook.Event) error {
 	switch event.Agent {
+	case "opencode":
+		if event.HookName != hook.HookStop && event.HookName != hook.HookSessionEnd {
+			return nil
+		}
+		for _, record := range modelusage.OpenCodeRecords(NormalizeSessionID(event.SessionID), event.Usage) {
+			at, _ := time.Parse(time.RFC3339Nano, record.Timestamp)
+			id, err := s.CurrentTurn(ctx, record.SessionID, at)
+			if err != nil {
+				return err
+			}
+			record.TurnID = id
+			if err := s.SaveToolUsage(ctx, event.Agent, record); err != nil {
+				return err
+			}
+		}
+		return nil
 	case "claude", "cowork", "codex", "antigravity":
 	default:
 		return nil
@@ -613,7 +630,13 @@ func writeToolUsage(ctx context.Context, db execer, key toolUsageKey, row toolUs
 }
 
 func (s *Store) PendingToolUsage(ctx context.Context, limit int) ([]ToolUsageRecord, error) {
-	rows, err := s.db.QueryContext(ctx, `select revision, agent, payload from tool_usage_records where exported=0 order by revision limit ?`, limit)
+	return s.PendingToolUsageForExport(ctx, limit, true)
+}
+
+// PendingToolUsageForExport applies wire compatibility before LIMIT. Even a
+// full batch of withheld rows must never starve another agent's upload.
+func (s *Store) PendingToolUsageForExport(ctx context.Context, limit int, includeOpenCode bool) ([]ToolUsageRecord, error) {
+	rows, err := s.db.QueryContext(ctx, `select revision, agent, payload from tool_usage_records where exported=0 and (? or agent <> 'opencode') order by revision limit ?`, includeOpenCode, limit)
 	if err != nil {
 		return nil, err
 	}

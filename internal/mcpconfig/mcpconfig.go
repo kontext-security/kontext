@@ -24,6 +24,8 @@
 //     Desktop session record of the claude.ai organization the CLI is
 //     signed in to (oauthAccount in ~/.claude.json) that lists the name.
 //   - Codex: config.toml [mcp_servers].
+//   - OpenCode: config directory, user and project .opencode folders,
+//     project files, custom config and global settings.
 //
 // The first source that defines a server wins whole, so a stdio entry
 // shadows a URL in a lower scope. A server that no source lists, a stdio
@@ -114,10 +116,10 @@ func (r *Resolver) SetScan(scan func() (agentauthority.Report, bool)) {
 // Server returns the configured URL of the MCP server behind toolName
 // (mcp__<server>__<tool>) for the agent that reported it, or "". name is
 // the server's display name when the tool name does not carry it (a Claude
-// Desktop connector), else "". cached reports a URL taken from Claude
-// Desktop's cached claude.ai connector list, or a name from the last
-// authority scan, rather than a config or the session's own record, so it
-// may predate a change to the connector. A lookup that does not finish
+// Desktop connector), else "". cached means that this identity may differ
+// from the one active in the session. This includes Claude Desktop's cached
+// connector list, the last authority scan and OpenCode configuration read
+// separately from its running plugin. A lookup that does not finish
 // within the timeout returns nothing.
 func (r *Resolver) Server(agent, sessionID, cwd, toolName string) (url, name string, cached bool) {
 	if !strings.HasPrefix(toolName, "mcp__") {
@@ -221,6 +223,10 @@ func (r *Resolver) lookup(agent, sessionID, cwd, toolName string) (url, name str
 	}
 	if agent == "antigravity" {
 		return r.antigravityURL(home, cwd, rest), "", false
+	}
+	if agent == "opencode" {
+		url := r.openCodeURL(home, cwd, rest)
+		return url, "", url != ""
 	}
 	return r.configURL(home, agent, cwd, server), "", false
 }
