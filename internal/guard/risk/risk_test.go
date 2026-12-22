@@ -769,3 +769,51 @@ func TestNormalizeTopLevelCommentQuotesDoNotHideFollowingCommand(t *testing.T) {
 		assertHeredocDestructive(t, ": a\\ #b 'railway volume delete production'", false)
 	})
 }
+
+func TestNormalizeShellSyntaxDoesNotHideFollowingRisk(t *testing.T) {
+	const risky = "railway volume delete production"
+	for name, command := range map[string]string{
+		"hash in parameter default":               ": ${x:- #}; " + risky,
+		"hash in regex group":                     "[[ a =~ (#|b) ]]; " + risky,
+		"hash in default before rejected heredoc": ": ${x:- #} <<$(marker)\nit's\n$(marker)\n" + risky,
+
+		"double-quoted newline between heredocs": ": <<A \"first\nsecond\" <<'a\"b'\nbody\nA\na\"b\n" + risky,
+		"single-quoted newline between heredocs": ": <<A 'first\nsecond' <<'a\"b'\nbody\nA\na\"b\n" + risky,
+		"substitution newline between heredocs":  ": <<A $(true\ntrue) <<'a\"b'\nbody\nA\na\"b\n" + risky,
+		"backslash comment after heredocs":       ": <<A <<'a\"b' # c \\\nbody\nA\na\"b\n" + risky,
+
+		"continued backquote comment":         ": <<A\n`true # note \\\nit's`\nA\n" + risky,
+		"continued comment with later quote":  ": <<A\n`true # note \\\nit's\n" + risky + "; echo \\'`\nA",
+		"continued dollar substitution":       ": <<A\n$(true # note \\\nit's\n)\nA\n" + risky,
+		"continued comment outside a heredoc": "x=`true # note \\\nit's`\n" + risky,
+
+		"substitution-shaped delimiter": ": <<$(marker)\nit's\n$(marker)\n" + risky,
+		"parameter-shaped delimiter":    ": <<${m}\nit's\n${m}\n" + risky,
+		"ANSI-C delimiter":              ": <<$'\\x41'\nit's\nA\n" + risky,
+		"rejected heredoc in quotes":    "x=\"$(cat <<$(m)\n5\"\n$(m)\n)\"\n" + risky,
+		"body read after its statement": "cat <<A; echo x\n`echo \"a\\\\\"b\"`\nA\n" + risky,
+	} {
+		t.Run(name, func(t *testing.T) {
+			assertHeredocDestructive(t, command, true)
+		})
+	}
+}
+
+func TestNormalizeShellDataStaysIgnored(t *testing.T) {
+	const data = "delete production database"
+	for name, command := range map[string]string{
+		"comment after parameter default":   ": ${x:-#} # " + data,
+		"trailing comment":                  "true\n# " + data,
+		"comment before syntax error":       "true # " + data + "\n(",
+		"quoted text before syntax error":   "echo '" + data + "' (",
+		"bodies after a quoted newline":     ": <<A \"x\ny\" <<'B'\n" + data + "\nA\n" + data + "\nB",
+		"adjacent quoted newlines":          ": <<A \"1\n2\"'3\n4' <<'B'\nbody\nA\nB\necho '" + data + "'",
+		"body read before a syntax error":   "cat <<A; echo x\n" + data + "\nA\n(",
+		"continued comment in backquotes":   ": <<A\n`true # note \\\n" + data + "`\nA",
+		"here-string before a syntax error": "cat <<<x '" + data + "' (",
+	} {
+		t.Run(name, func(t *testing.T) {
+			assertHeredocDestructive(t, command, false)
+		})
+	}
+}
