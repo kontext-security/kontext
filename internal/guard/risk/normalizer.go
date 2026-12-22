@@ -505,24 +505,52 @@ func commandRiskText(command string) string {
 // error cannot discard heredocs that were already parsed safely; the unparsed
 // tail adds no span and therefore stays visible to the risk scan. Unquoted
 // heredoc bodies keep their expansions: every one when keepParamExp is set (so
-// credential references stay visible), otherwise only the executable ones
-// (command and arithmetic substitutions), because a parameter default such as
-// ${x:-text} is data, not a command.
+// credential references stay visible), otherwise only command substitutions,
+// because a parameter default such as ${x:-text} or an arithmetic operand is
+// data, not a command. Kept substitutions lose their comments and the
+// backslashes Bash removes before it parses a backquoted command.
 func stripHereDocs(command string, keepParamExp bool) string {
+	type span struct{ start, end int }
 	var redirects []*syntax.Redirect
-	_ = syntax.NewParser(syntax.Variant(syntax.LangBash)).Stmts(strings.NewReader(command), func(stmt *syntax.Stmt) bool {
+	var noise []span // comments and backquote escapes, dropped from kept parts
+	escapes := make(map[int]bool)
+	var parents []syntax.Node
+	parser := syntax.NewParser(syntax.Variant(syntax.LangBash), syntax.KeepComments(true))
+	// Do not leave this loop early: StmtsSeq can yield a second error after the
+	// first, which panics once the loop has ended (Parser.Stmts does that).
+	for stmt, err := range parser.StmtsSeq(strings.NewReader(command)) {
+		if err != nil {
+			continue
+		}
 		syntax.Walk(stmt, func(node syntax.Node) bool {
-			if r, ok := node.(*syntax.Redirect); ok && (r.Op == syntax.Hdoc || r.Op == syntax.DashHdoc) && r.Word != nil {
-				redirects = append(redirects, r)
+			if node == nil {
+				parents = parents[:len(parents)-1]
+				return true
 			}
+			switch n := node.(type) {
+			case *syntax.Redirect:
+				if (n.Op == syntax.Hdoc || n.Op == syntax.DashHdoc) && n.Word != nil {
+					redirects = append(redirects, n)
+				}
+			case *syntax.CmdSubst:
+				if n.Backquotes {
+					_, inDouble := parents[len(parents)-1].(*syntax.DblQuoted)
+					markBackquoteEscapes(command, n, inDouble, escapes)
+				}
+			case *syntax.Comment:
+				noise = append(noise, span{int(n.Hash.Offset()), commentEnd(command, n, parents)})
+			}
+			parents = append(parents, node)
 			return true
 		})
-		return true
-	})
+	}
+	for i := range escapes {
+		noise = append(noise, span{i, i + 1})
+	}
+	sort.Slice(noise, func(i, j int) bool { return noise[i].start < noise[j].start })
 	// Bodies follow the opening line in the source order of their "<<" words.
 	sort.Slice(redirects, func(i, j int) bool { return redirects[i].Word.Pos().Offset() < redirects[j].Word.Pos().Offset() })
 
-	type span struct{ start, end int }
 	var spans []span
 	lineNext := make(map[int]int)
 	for _, r := range redirects {
@@ -574,10 +602,14 @@ func stripHereDocs(command string, keepParamExp bool) string {
 					continue
 				}
 				skipTo(ps)
-				// A comment inside a kept substitution is data; its quote
-				// characters must not reach stripQuotedText.
-				for _, c := range shellCommentSpans(command[ps:pe]) {
-					spans = append(spans, span{ps + c[0], ps + c[1]})
+				// Quote characters in a comment and backslashes Bash removes
+				// must not reach stripQuotedText.
+				first := sort.Search(len(noise), func(i int) bool { return noise[i].start >= ps })
+				for _, n := range noise[first:] {
+					if n.start >= pe {
+						break
+					}
+					spans = append(spans, span{n.start, min(n.end, pe)})
 				}
 				pos, kept = pe, true
 			}
@@ -602,11 +634,11 @@ func stripHereDocs(command string, keepParamExp bool) string {
 	var b strings.Builder
 	pos := 0
 	for _, s := range spans {
-		if s.start < pos {
-			continue // nested inside an earlier heredoc
+		// Spans of a nested heredoc can overlap those of the outer one.
+		if s.start > pos {
+			b.WriteString(command[pos:s.start])
 		}
-		b.WriteString(command[pos:s.start])
-		pos = s.end
+		pos = max(pos, s.end)
 	}
 	b.WriteString(command[pos:])
 	return b.String()
@@ -614,8 +646,9 @@ func stripHereDocs(command string, keepParamExp bool) string {
 
 // hereDocKeptParts returns the outermost expansions of an unquoted heredoc body
 // that must stay visible. With keepParamExp every non-literal part is kept.
-// Otherwise it descends through parameter expansions and keeps only command and
-// arithmetic substitutions, so ${x:-$(cmd)} keeps $(cmd) but not literal text.
+// Otherwise it descends through parameter and arithmetic expansions and keeps
+// only command substitutions, so ${x:-$(cmd)} and $((n + $(cmd))) keep $(cmd)
+// but not literal text or operand names.
 func hereDocKeptParts(parts []syntax.WordPart, keepParamExp bool) []syntax.Node {
 	var kept []syntax.Node
 	for _, part := range parts {
@@ -627,8 +660,7 @@ func hereDocKeptParts(parts []syntax.WordPart, keepParamExp bool) []syntax.Node 
 			continue
 		}
 		syntax.Walk(part, func(node syntax.Node) bool {
-			switch node.(type) {
-			case *syntax.CmdSubst, *syntax.ArithmExp:
+			if _, ok := node.(*syntax.CmdSubst); ok {
 				kept = append(kept, node)
 				return false
 			}
@@ -662,26 +694,47 @@ func heredocBodyStart(command string, from int) int {
 	return -1
 }
 
-// shellCommentSpans returns the [start, end) offsets of the comments in a
-// fragment, found by the Bash parser so a "#" inside a word or quote is not
-// counted. A fragment that does not parse yields none and stays visible.
-func shellCommentSpans(fragment string) [][2]int {
-	file, err := syntax.NewParser(syntax.Variant(syntax.LangBash), syntax.KeepComments(true)).Parse(strings.NewReader(fragment), "")
-	if err != nil {
-		return nil
-	}
-	var out [][2]int
-	syntax.Walk(file, func(node syntax.Node) bool {
-		if c, ok := node.(*syntax.Comment); ok {
-			start := int(c.Hash.Offset())
-			end := start + 1 + len(c.Text)
-			if start >= 0 && end <= len(fragment) {
-				out = append(out, [2]int{start, end})
-			}
+// markBackquoteEscapes adds to escapes the offsets of the backslashes Bash
+// removes from a backquoted substitution before parsing it: those before "$",
+// "`" or "\", and before a double quote when the substitution itself sits in
+// double quotes. Each nesting level removes its own layer, so callers must mark
+// an outer substitution before the ones inside it.
+func markBackquoteEscapes(command string, cs *syntax.CmdSubst, inDouble bool, escapes map[int]bool) {
+	end := min(int(cs.Right.Offset()), len(command))
+	next := func(i int) int {
+		for i++; i < end && escapes[i]; i++ {
 		}
-		return true
-	})
-	return out
+		return i
+	}
+	for i := next(int(cs.Left.Offset())); i < end; i = next(i) {
+		if command[i] != '\\' {
+			continue
+		}
+		n := next(i)
+		if n >= end {
+			return
+		}
+		if c := command[n]; c == '$' || c == '`' || c == '\\' || (inDouble && c == '"') {
+			escapes[i] = true
+			i = n
+		}
+	}
+}
+
+// commentEnd returns the offset where a comment ends in the source: the line
+// break, or the closing backquote of the substitution around it. The parsed
+// comment text cannot give this, as it omits removed backquote escapes.
+func commentEnd(command string, c *syntax.Comment, parents []syntax.Node) int {
+	start, end := int(c.Hash.Offset()), len(command)
+	if i := strings.IndexByte(command[start:], '\n'); i >= 0 {
+		end = start + i
+	}
+	for _, p := range parents {
+		if cs, ok := p.(*syntax.CmdSubst); ok && cs.Backquotes {
+			end = min(end, int(cs.Right.Offset()))
+		}
+	}
+	return end
 }
 
 // emptyHereDocSpan locates the terminator line of a heredoc whose body is

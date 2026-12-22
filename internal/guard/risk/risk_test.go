@@ -642,7 +642,9 @@ func TestStripHereDocsWithoutParamExp(t *testing.T) {
 	tests := []struct{ name, command, want string }{
 		{"default text dropped", "cat <<EOF\n${m:-delete production}\nEOF\nafter", "cat <<EOF\nafter"},
 		{"nested substitution kept", "cat <<EOF\n${m:-$(cmd)}\nEOF\nafter", "cat <<EOF\n$(cmd)\nafter"},
-		{"arithmetic kept", "cat <<EOF\n$((1+2))\nEOF\nafter", "cat <<EOF\n$((1+2))\nafter"},
+		{"arithmetic dropped", "cat <<EOF\n$((1+2))\nEOF\nafter", "cat <<EOF\nafter"},
+		{"arithmetic substitutions kept", "cat <<EOF\n$((x + $(cmd1) + `cmd2`))\nEOF\nafter", "cat <<EOF\n$(cmd1)`cmd2`\nafter"},
+		{"backquote escapes resolved", "cat <<EOF\n`echo \"a\\\\\"b\"`\nEOF\nafter", "cat <<EOF\n`echo \"a\\\"b\"`\nafter"},
 		{"plain parameter dropped", "cat <<EOF\n$AWS_SECRET_ACCESS_KEY\nEOF\nafter", "cat <<EOF\nafter"},
 	}
 	for _, tt := range tests {
@@ -707,4 +709,45 @@ func TestStripQuotedTextAnsiPrefixAcrossLineContinuation(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestNormalizeHeredocBackquoteEscapesKeepFollowingRisk(t *testing.T) {
+	const risky = "\nrailway volume delete production"
+	for name, command := range map[string]string{
+		"escaped backslash before quote": "cat <<EOF\n`echo \"a\\\\\"b\"`\nEOF",
+		"inside parameter default":       "cat <<EOF\n${x:-`echo \"a\\\\\"b\"`}\nEOF",
+		"inside dollar substitution":     "cat <<EOF\n$(: `echo \"a\\\\\"b\"`)\nEOF",
+		"nested backquotes":              "cat <<EOF\n`echo \\`echo \"a\\\\\\\\\\\"\\``\nEOF",
+		"heredoc inside backquotes":      "x=`cat <<EOF\n$(echo \"a\\\\\"b\")\nEOF\n`",
+		"comment with escapes":           "cat <<EOF\n`true # \\\\ its'`\nEOF",
+	} {
+		t.Run(name, func(t *testing.T) {
+			assertHeredocDestructive(t, command+risky, true)
+			assertHeredocDestructive(t, command, false)
+		})
+	}
+}
+
+func TestNormalizeHeredocArithmeticKeepsOnlySubstitutions(t *testing.T) {
+	for _, command := range []string{
+		"cat <<EOF\n$((delete + database))\nEOF",
+		"cat <<EOF\n$((delete + $(echo 1) + database))\nEOF",
+		"cat <<EOF\n${x:-$((delete + database))}\nEOF",
+	} {
+		assertHeredocDestructive(t, command, false)
+	}
+	for _, command := range []string{
+		"cat <<EOF\n$(( $(railway volume delete production) + 1 ))\nEOF",
+		"cat <<EOF\n$(( `railway volume delete production` + 1 ))\nEOF",
+		"cat <<EOF\n$(( a[$(railway volume delete production)] + 1 ))\nEOF",
+		"cat <<EOF\n$(( ${a:-$(railway volume delete production)} + 1 ))\nEOF",
+		"cat <<EOF\n$((delete + database))\nEOF\nrailway volume delete production",
+	} {
+		assertHeredocDestructive(t, command, true)
+	}
+}
+
+func TestNormalizeUnterminatedHeredocBeforeSemicolon(t *testing.T) {
+	assertHeredocDestructive(t, "cat <<EOF ;\n", false)
+	assertHeredocDestructive(t, "cat <<EOF ; railway volume delete production\nbody\n", true)
 }
