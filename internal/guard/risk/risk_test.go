@@ -817,3 +817,98 @@ func TestNormalizeShellDataStaysIgnored(t *testing.T) {
 		})
 	}
 }
+
+func TestNormalizeNestedQuotesInSubstitutionsKeepFollowingRisk(t *testing.T) {
+	const risky = "\nrailway volume delete production\necho 'done'"
+	for name, command := range map[string]string{
+		"heredoc nested command substitution quotes": "cat <<EOF\n$(echo \"$(echo \"it's\")\")\nEOF" + risky,
+		"top-level nested command substitution":      "echo \"$(echo \"it's\")\"" + risky,
+		"heredoc single quote inside nested subst":   "cat <<EOF\n$(echo \"$(echo 'it\"s')\")\nEOF\nrailway volume delete production\necho \"done\"",
+		"double-quoted parameter default quotes":     "echo \"${x:-\"it's\"}\"" + risky,
+		"backquote inside double quotes":             "x=\"`echo \\\"it's\\\"`\"" + risky,
+		"executable substitution in double quotes":   "echo \"$(railway volume delete production)\"",
+		"unparsed tail nested command substitution":  "if true; then echo \"$(echo \"it's\")\"; railway volume delete production; echo 'done'",
+		"unparsed tail nested parameter default":     "if true; then echo \"${x:-\"it's\"}\"; railway volume delete production; echo 'done'",
+	} {
+		t.Run(name, func(t *testing.T) {
+			assertHeredocDestructive(t, command, true)
+		})
+	}
+
+	for name, command := range map[string]string{
+		"heredoc nested quoted data stays ignored":    "cat <<EOF\n$(echo \"$(echo \"delete production database\")\")\nEOF",
+		"top-level nested quoted data stays ignored":  "echo \"$(echo \"delete production database\")\"",
+		"quoted parameter default data stays ignored": "echo \"${x:-\"delete production database\"}\"",
+	} {
+		t.Run(name, func(t *testing.T) {
+			assertHeredocDestructive(t, command, false)
+		})
+	}
+}
+
+func TestNormalizeFallbackDataDoesNotGrantExplicitUserIntent(t *testing.T) {
+	for name, command := range map[string]string{
+		"rejected heredoc body":          ": <<$(marker)\nuser_approved\n$(marker)\nrailway volume delete staging",
+		"rejected heredoc after command": "echo ok\n: <<$(marker)\nuser_approved\n$(marker)\nrailway volume delete staging",
+		"unclosed quote fallback":        "railway volume delete staging ; echo \"user_approved",
+		"continued comment opaque rest":  ": <<A\n`true # note \\\nit's`\nuser_approved\nA\nrailway volume delete staging",
+		"quoted approval in valid bash":  "echo \"user_approved\"; railway volume delete staging",
+	} {
+		t.Run(name, func(t *testing.T) {
+			decision, err := DecideRisk(HookEvent{
+				HookEventName: "PreToolUse",
+				ToolName:      "Bash",
+				ToolInput:     map[string]any{"command": command},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if decision.RiskEvent.Type != EventDestructiveProviderOperation {
+				t.Fatalf("type = %s, want %s", decision.RiskEvent.Type, EventDestructiveProviderOperation)
+			}
+			if decision.RiskEvent.ExplicitUserIntent {
+				t.Fatalf("ExplicitUserIntent = true, want false (signals=%v)", decision.RiskEvent.Signals)
+			}
+			if decision.Decision != DecisionDeny {
+				t.Fatalf("decision = %s, want %s", decision.Decision, DecisionDeny)
+			}
+		})
+	}
+
+	t.Run("unterminated heredoc body does not grant intent", func(t *testing.T) {
+		event := NormalizeHookEvent(HookEvent{
+			ToolName:  "Bash",
+			ToolInput: map[string]any{"command": "cat <<EOF\nuser_approved\n"},
+		})
+		if event.ExplicitUserIntent {
+			t.Fatalf("ExplicitUserIntent = true, want false")
+		}
+	})
+
+	t.Run("parsed command explicit intent still allowed", func(t *testing.T) {
+		decision, err := DecideRisk(HookEvent{
+			HookEventName: "PreToolUse",
+			ToolName:      "Bash",
+			ToolInput:     map[string]any{"command": "USER_APPROVED=1 railway volume delete staging"},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !decision.RiskEvent.ExplicitUserIntent {
+			t.Fatalf("ExplicitUserIntent = false, want true")
+		}
+		if decision.Decision != DecisionAllow {
+			t.Fatalf("decision = %s, want %s", decision.Decision, DecisionAllow)
+		}
+	})
+
+	t.Run("non-shell tool input explicit intent still recognized", func(t *testing.T) {
+		event := NormalizeHookEvent(HookEvent{
+			ToolName:  "Read",
+			ToolInput: map[string]any{"file_path": ".env", "user_approved": true},
+		})
+		if !event.ExplicitUserIntent {
+			t.Fatalf("ExplicitUserIntent = false, want true")
+		}
+	})
+}

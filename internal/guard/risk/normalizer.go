@@ -51,7 +51,7 @@ func NormalizeHookEvent(event HookEvent) RiskEvent {
 	if command == "" {
 		inputText = strings.ToLower(MarshalInput(event.ToolInput))
 	}
-	commandSignalText := commandRiskText(command)
+	commandSignalText, commandIntentText := commandRiskTexts(command)
 	environmentText := inputText + " " + strings.ToLower(path)
 	if command != "" {
 		environmentText = strings.ToLower(commandSignalText + " " + path)
@@ -124,7 +124,8 @@ func NormalizeHookEvent(event HookEvent) RiskEvent {
 		riskEvent.Type = EventUnknown
 		addSignal(&riskEvent, signalSet, "unknown_high_risk")
 	}
-	if explicitIntent(combined) {
+	intentText := strings.ToLower(fmt.Sprintf("%s %s %s", toolName, commandIntentText, combinedInput))
+	if explicitIntent(intentText) {
 		riskEvent.ExplicitUserIntent = true
 		addSignal(&riskEvent, signalSet, "explicit_user_intent")
 	}
@@ -492,9 +493,14 @@ func observesCredential(command string, eventType EventType) bool {
 	return credentialReference.MatchString(stripHereDocs(command, true))
 }
 
-func commandRiskText(command string) string {
+// commandRiskTexts returns two command views: riskText fails closed by keeping
+// unparsed tail and opaque fallback bytes so destructive commands cannot hide;
+// intentText includes only statements the parser completed (with heredocs,
+// comments and quoted literals stripped), so fallback-only data cannot satisfy
+// explicit-intent overrides.
+func commandRiskTexts(command string) (riskText, intentText string) {
 	parsed, tail, opaque := splitHereDocs(command, false, true)
-	return stripQuotes(parsed, true) + stripQuotes(tail, false) + opaque
+	return parsed + stripQuotedText(tail) + opaque, parsed
 }
 
 // stripHereDocs removes heredoc bodies and their terminator lines, keeping the
@@ -515,14 +521,19 @@ func stripHereDocs(command string, keepParamExp bool) string {
 }
 
 // splitHereDocs strips heredocs and returns the command in three parts: the
-// statements the parser completed, whose comments are all known; the tail it
-// did not complete; and the opaque rest, where it is unclear which bytes are
-// heredoc text, so quotes and comments there must not hide anything.
-func splitHereDocs(command string, keepParamExp, stripComments bool) (parsed, tail, opaque string) {
-	type span struct{ start, end int }
+// statements the parser completed, whose quotes and comments are all known;
+// the tail it did not complete; and the opaque rest, where it is unclear which
+// bytes are heredoc text, so quotes and comments there must not hide anything.
+// When stripData is set, parsed also blanks comments and quoted literal data
+// using the parsed AST while keeping executable command substitutions intact.
+func splitHereDocs(command string, keepParamExp, stripData bool) (parsed, tail, opaque string) {
+	type span struct {
+		start, end int
+		space      bool
+	}
 	var redirects, pending []*syntax.Redirect // pending ones have no body yet
 	var noise []span                          // comments and backquote escapes, dropped from kept parts
-	var comments []span                       // all parsed comments, dropped when stripComments is set
+	var dataSpans []span                      // parsed comments and quoted literals, blanked when stripData is set
 	escapes := make(map[int]bool)
 	words := make(map[int]int) // start to end of nodes that can hold a line break
 	parsedEnd, opaqueStart := 0, len(command)
@@ -551,11 +562,33 @@ func splitHereDocs(command string, keepParamExp, stripComments bool) (parsed, ta
 				// The parser reads the continued line as commands.
 				opaqueStart = min(opaqueStart, end)
 			}
-			cs := span{int(n.Hash.Offset()), end}
+			cs := span{start: int(n.Hash.Offset()), end: end}
 			parsedEnd = max(parsedEnd, end)
 			noise = append(noise, cs)
-			if stripComments {
-				comments = append(comments, cs)
+			if stripData {
+				dataSpans = append(dataSpans, span{start: cs.start, end: cs.end, space: true})
+			}
+		case *syntax.SglQuoted:
+			if stripData {
+				dataSpans = append(dataSpans, span{start: int(n.Pos().Offset()), end: int(n.End().Offset()), space: true})
+			}
+		case *syntax.DblQuoted:
+			if stripData {
+				ds, de := int(n.Pos().Offset()), int(n.End().Offset())
+				pos := ds
+				for _, kept := range hereDocKeptParts(n.Parts, false) {
+					ks, ke := int(kept.Pos().Offset()), int(kept.End().Offset())
+					if ks < pos || ks >= ke || ke > de {
+						continue
+					}
+					if ks > pos {
+						dataSpans = append(dataSpans, span{start: pos, end: ks, space: true})
+					}
+					pos = ke
+				}
+				if de > pos {
+					dataSpans = append(dataSpans, span{start: pos, end: de, space: true})
+				}
 			}
 		}
 		switch node.(type) {
@@ -611,7 +644,7 @@ func splitHereDocs(command string, keepParamExp, stripComments bool) (parsed, ta
 		}
 	}
 	for i := range escapes {
-		noise = append(noise, span{i, i + 1})
+		noise = append(noise, span{start: i, end: i + 1})
 	}
 	sort.Slice(noise, func(i, j int) bool { return noise[i].start < noise[j].start })
 	// Bodies follow the opening line in the source order of their "<<" words.
@@ -628,7 +661,7 @@ func splitHereDocs(command string, keepParamExp, stripComments bool) (parsed, ta
 		var s span
 		if r.Hdoc != nil {
 			// The span covers the body and the terminator line.
-			s = span{int(r.Hdoc.Pos().Offset()), int(r.Hdoc.End().Offset())}
+			s = span{start: int(r.Hdoc.Pos().Offset()), end: int(r.Hdoc.End().Offset())}
 			if s.start < 0 || s.start >= s.end || s.end > len(command) {
 				continue
 			}
@@ -654,14 +687,14 @@ func splitHereDocs(command string, keepParamExp, stripComments bool) (parsed, ta
 					if i := strings.IndexByte(command[pos:to], '\n'); i >= 0 {
 						to2 := pos + i
 						if to2 > from {
-							spans = append(spans, span{from, to2})
+							spans = append(spans, span{start: from, end: to2})
 						}
 						pos = to2 + 1
 						from = pos
 					}
 				}
 				if to > from {
-					spans = append(spans, span{from, to})
+					spans = append(spans, span{start: from, end: to})
 				}
 				pos = to
 			}
@@ -678,7 +711,7 @@ func splitHereDocs(command string, keepParamExp, stripComments bool) (parsed, ta
 					if n.start >= pe {
 						break
 					}
-					spans = append(spans, span{n.start, min(n.end, pe)})
+					spans = append(spans, span{start: n.start, end: min(n.end, pe)})
 				}
 				pos, kept = pe, true
 			}
@@ -691,28 +724,43 @@ func splitHereDocs(command string, keepParamExp, stripComments bool) (parsed, ta
 				continue
 			}
 			start := max(lineBodyStart, lineNext[lineBodyStart])
-			var ok bool
-			if s, ok = emptyHereDocSpan(command, r, start); !ok {
+			es, ee, ok := emptyHereDocSpan(command, r, start)
+			if !ok {
 				opaqueStart = min(opaqueStart, start)
 				continue
 			}
+			s = span{start: es, end: ee}
 			lineNext[lineBodyStart] = s.end
 		}
 		spans = append(spans, s)
 	}
-	if stripComments {
-		spans = append(spans, comments...)
+	if stripData {
+		spans = append(spans, dataSpans...)
 	}
-	sort.Slice(spans, func(i, j int) bool { return spans[i].start < spans[j].start })
+	sort.Slice(spans, func(i, j int) bool {
+		if spans[i].start != spans[j].start {
+			return spans[i].start < spans[j].start
+		}
+		return spans[i].end > spans[j].end
+	})
 	parsedEnd = min(parsedEnd, opaqueStart)
 	part := func(pos, end int) string {
 		var b strings.Builder
 		for _, s := range spans {
-			// Spans of a nested heredoc can overlap those of the outer one.
-			if s.start > pos {
-				b.WriteString(command[pos:min(s.start, end)])
+			// Spans of a nested heredoc or quote can overlap those of an outer one.
+			if s.end <= pos {
+				continue
 			}
-			if pos = max(pos, s.end); pos >= end {
+			if s.start >= end {
+				break
+			}
+			if s.start > pos {
+				b.WriteString(command[pos:s.start])
+			}
+			if s.space {
+				b.WriteByte(' ')
+			}
+			if pos = s.end; pos >= end {
 				return b.String()
 			}
 		}
@@ -837,14 +885,13 @@ func commentEnd(command string, c *syntax.Comment, parents []syntax.Node) (end i
 // emptyHereDocSpan locates the terminator line of a heredoc whose body is
 // empty. It reports false when the delimiter is not statically known or the
 // terminator line is absent, so the text stays visible.
-func emptyHereDocSpan(command string, r *syntax.Redirect, start int) (struct{ start, end int }, bool) {
-	none := struct{ start, end int }{}
+func emptyHereDocSpan(command string, r *syntax.Redirect, start int) (int, int, bool) {
 	if start < 0 || start >= len(command) {
-		return none, false
+		return 0, 0, false
 	}
 	delim, ok := hereDocDelimiter(r.Word)
 	if !ok {
-		return none, false
+		return 0, 0, false
 	}
 	end := len(command)
 	if i := strings.IndexByte(command[start:], '\n'); i >= 0 {
@@ -855,9 +902,9 @@ func emptyHereDocSpan(command string, r *syntax.Redirect, start int) (struct{ st
 		line = strings.TrimLeft(line, "\t")
 	}
 	if line != delim {
-		return none, false
+		return 0, 0, false
 	}
-	return struct{ start, end int }{start, end}, true
+	return start, end, true
 }
 
 // hereDocDelimiter returns the delimiter text the shell compares terminator
@@ -911,17 +958,20 @@ func isShellWordSep(r rune) bool {
 	}
 }
 
+// stripQuotedText blanks quoted text and comments in unparsed shell tails,
+// stopping at a heredoc whose body it cannot distinguish from commands. It
+// tracks nested $(...) and ${...} quote contexts inside double quotes so inner
+// quotes cannot toggle the outer quote state. A quote or nested context that
+// never closes stays visible (fail-closed).
 func stripQuotedText(value string) string {
-	return stripQuotes(value, false)
-}
-
-// stripQuotes blanks quoted text. Unless value was parsed and has lost its
-// comments, it also blanks comments and stops at a heredoc, whose body it cannot
-// tell from commands. A quote that never closes was misread, so it stays.
-func stripQuotes(value string, parsed bool) string {
+	type substFrame struct {
+		close rune
+		depth int
+	}
 	var b strings.Builder
-	var nesting []rune // open "${" and "(", innermost last
-	angles := 0        // length of the current run of "<"
+	var nesting []rune     // open "${" and "(", innermost last
+	var subst []substFrame // open "$(...)" / "${...}" contexts inside double quotes
+	angles := 0            // length of the current run of "<"
 	quoteIn, quoteOut := 0, 0
 	inSingle := false
 	inDouble := false
@@ -939,7 +989,7 @@ func stripQuotes(value string, parsed bool) string {
 	beforeEscapeWordStart := true
 	for i, r := range value {
 		cur := r
-		if !parsed && !inComment && !inSingle {
+		if !inComment && !inSingle {
 			if r == '<' && !escaped {
 				angles++
 			} else if angles == 2 {
@@ -948,7 +998,7 @@ func stripQuotes(value string, parsed bool) string {
 				angles = 0
 			}
 		}
-		if !inSingle && !inDouble {
+		if !inSingle && !inDouble && len(subst) == 0 {
 			quoteIn, quoteOut = i, b.Len()
 		}
 		switch {
@@ -979,7 +1029,9 @@ func stripQuotes(value string, parsed bool) string {
 			if !inSingle && !inDouble {
 				b.WriteRune(r)
 			}
-		case r == '#' && !parsed && !inSingle && !inDouble && atWordStart && (len(nesting) == 0 || nesting[len(nesting)-1] != '{'):
+		case r == '#' && !inSingle && !inDouble && atWordStart &&
+			(len(nesting) == 0 || nesting[len(nesting)-1] != '{') &&
+			(len(subst) == 0 || subst[len(subst)-1].close != '}'):
 			inComment = true
 			atWordStart = false
 			b.WriteRune(' ')
@@ -992,6 +1044,15 @@ func stripQuotes(value string, parsed bool) string {
 			inDouble = !inDouble
 			atWordStart = false
 			b.WriteRune(' ')
+		case inDouble && prev == '$' && (r == '(' || r == '{'):
+			closeRune := ')'
+			if r == '{' {
+				closeRune = '}'
+			}
+			subst = append(subst, substFrame{close: closeRune, depth: 1})
+			inDouble = false
+			atWordStart = r == '('
+			b.WriteRune(r)
 		case inSingle || inDouble:
 			atWordStart = false
 			if r == '\n' {
@@ -1000,6 +1061,23 @@ func stripQuotes(value string, parsed bool) string {
 				b.WriteRune(' ')
 			}
 		default:
+			if len(subst) > 0 {
+				top := &subst[len(subst)-1]
+				switch {
+				case top.close == ')' && r == '(' || top.close == '}' && r == '{' && prev == '$':
+					top.depth++
+				case r == top.close:
+					top.depth--
+					if top.depth == 0 {
+						subst = subst[:len(subst)-1]
+						inDouble = true
+						atWordStart = false
+						b.WriteRune(r)
+						prev = cur
+						continue
+					}
+				}
+			}
 			n := len(nesting)
 			switch {
 			case r == '(' || r == '{' && prev == '$':
@@ -1012,7 +1090,7 @@ func stripQuotes(value string, parsed bool) string {
 		}
 		prev = cur
 	}
-	if inSingle || inDouble {
+	if inSingle || inDouble || len(subst) > 0 {
 		return b.String()[:quoteOut] + value[quoteIn:]
 	}
 	return b.String()
