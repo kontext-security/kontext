@@ -751,3 +751,21 @@ func TestNormalizeUnterminatedHeredocBeforeSemicolon(t *testing.T) {
 	assertHeredocDestructive(t, "cat <<EOF ;\n", false)
 	assertHeredocDestructive(t, "cat <<EOF ; railway volume delete production\nbody\n", true)
 }
+
+func TestNormalizeTopLevelCommentQuotesDoNotHideFollowingCommand(t *testing.T) {
+	risky := "\nrailway volume delete production"
+	for name, command := range map[string]string{
+		"comment with escaped-looking apostrophes": "true # '\\''" + risky,
+		"comment with single apostrophe":           "true # don't hide" + risky,
+		"comment before syntax error":              "if true; then # '\\''" + risky,
+		"backquoted comment on same line":          "x=`true # '\\''`; railway volume delete production",
+	} {
+		t.Run(name, func(t *testing.T) {
+			assertHeredocDestructive(t, command, true)
+		})
+	}
+
+	t.Run("escaped space before hash keeps following single-quoted text quoted", func(t *testing.T) {
+		assertHeredocDestructive(t, ": a\\ #b 'railway volume delete production'", false)
+	})
+}

@@ -493,7 +493,7 @@ func observesCredential(command string, eventType EventType) bool {
 }
 
 func commandRiskText(command string) string {
-	withoutDocs := stripHereDocs(command, false)
+	withoutDocs := stripHereDocsWithOptions(command, false, true)
 	return stripQuotedText(withoutDocs)
 }
 
@@ -510,9 +510,14 @@ func commandRiskText(command string) string {
 // data, not a command. Kept substitutions lose their comments and the
 // backslashes Bash removes before it parses a backquoted command.
 func stripHereDocs(command string, keepParamExp bool) string {
+	return stripHereDocsWithOptions(command, keepParamExp, false)
+}
+
+func stripHereDocsWithOptions(command string, keepParamExp, stripComments bool) string {
 	type span struct{ start, end int }
 	var redirects []*syntax.Redirect
-	var noise []span // comments and backquote escapes, dropped from kept parts
+	var noise []span    // comments and backquote escapes, dropped from kept parts
+	var comments []span // all parsed comments, dropped when stripComments is set
 	escapes := make(map[int]bool)
 	var parents []syntax.Node
 	parser := syntax.NewParser(syntax.Variant(syntax.LangBash), syntax.KeepComments(true))
@@ -538,7 +543,11 @@ func stripHereDocs(command string, keepParamExp bool) string {
 					markBackquoteEscapes(command, n, inDouble, escapes)
 				}
 			case *syntax.Comment:
-				noise = append(noise, span{int(n.Hash.Offset()), commentEnd(command, n, parents)})
+				cs := span{int(n.Hash.Offset()), commentEnd(command, n, parents)}
+				noise = append(noise, cs)
+				if stripComments {
+					comments = append(comments, cs)
+				}
 			}
 			parents = append(parents, node)
 			return true
@@ -629,6 +638,9 @@ func stripHereDocs(command string, keepParamExp bool) string {
 			lineNext[lineBodyStart] = s.end
 		}
 		spans = append(spans, s)
+	}
+	if stripComments {
+		spans = append(spans, comments...)
 	}
 	sort.Slice(spans, func(i, j int) bool { return spans[i].start < spans[j].start })
 	var b strings.Builder
@@ -805,11 +817,22 @@ func hereDocDelimiter(word *syntax.Word) (string, bool) {
 	return b.String(), true
 }
 
+func isShellWordSep(r rune) bool {
+	switch r {
+	case ' ', '\t', '\n', '\r', ';', '&', '|', '(', ')', '<', '>':
+		return true
+	default:
+		return false
+	}
+}
+
 func stripQuotedText(value string) string {
 	var b strings.Builder
 	inSingle := false
 	inDouble := false
+	inComment := false
 	escaped := false
+	atWordStart := true
 	// inANSI marks a $'...' string, where a backslash does escape the quote;
 	// in a plain '...' string a backslash is literal.
 	inANSI := false
@@ -818,14 +841,25 @@ func stripQuotedText(value string) string {
 	// line continuation can leave the preceding rune in place: a "$" and a
 	// quote split by backslash-newline still form an ANSI-C string opener.
 	beforeEscape := rune(0)
+	beforeEscapeWordStart := true
 	for _, r := range value {
 		cur := r
 		switch {
+		case inComment:
+			if r == '\n' {
+				inComment = false
+				atWordStart = true
+				b.WriteRune('\n')
+			} else {
+				b.WriteRune(' ')
+			}
 		case escaped:
 			escaped = false
 			cur = 0
+			atWordStart = false
 			if r == '\n' && !inSingle {
 				cur = beforeEscape
+				atWordStart = beforeEscapeWordStart
 			}
 			if !inSingle && !inDouble {
 				b.WriteRune(r)
@@ -833,23 +867,33 @@ func stripQuotedText(value string) string {
 		case r == '\\' && (!inSingle || inANSI):
 			escaped = true
 			beforeEscape = prev
+			beforeEscapeWordStart = atWordStart
+			atWordStart = false
 			if !inSingle && !inDouble {
 				b.WriteRune(r)
 			}
+		case r == '#' && !inSingle && !inDouble && atWordStart:
+			inComment = true
+			atWordStart = false
+			b.WriteRune(' ')
 		case r == '\'' && !inDouble:
 			inANSI = !inSingle && prev == '$'
 			inSingle = !inSingle
+			atWordStart = false
 			b.WriteRune(' ')
 		case r == '"' && !inSingle:
 			inDouble = !inDouble
+			atWordStart = false
 			b.WriteRune(' ')
 		case inSingle || inDouble:
+			atWordStart = false
 			if r == '\n' {
 				b.WriteRune('\n')
 			} else {
 				b.WriteRune(' ')
 			}
 		default:
+			atWordStart = isShellWordSep(r)
 			b.WriteRune(r)
 		}
 		prev = cur
