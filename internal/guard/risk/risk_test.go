@@ -482,6 +482,46 @@ func TestStripHereDocsIgnoresHereStrings(t *testing.T) {
 			input: "read -r x <<<\"hello\"\ncat <<'EOF'\nproduction database delete\nEOF\necho done",
 			want:  "read -r x <<<\"hello\"\ncat <<'EOF'\necho done",
 		},
+		{
+			name:  "five angle brackets fail closed",
+			input: "cat <<<<<EOF\nrailway volume delete production",
+			want:  "cat <<<<<EOF\nrailway volume delete production",
+		},
+		{
+			name:  "here-string followed by adjacent heredoc on same line",
+			input: ": <<<unused<<'EOF'\ndelete production database\nEOF",
+			want:  ": <<<unused<<'EOF'",
+		},
+		{
+			name:  "quoted here-string containing << followed by real heredoc",
+			input: ": <<<'a<<b' <<'EOF'\ndelete production database\nEOF",
+			want:  ": <<<'a<<b' <<'EOF'",
+		},
+		{
+			name:  "multiple here-strings before heredoc on same line",
+			input: "cat <<<'a<<b' <<<'c' <<'EOF'\ndelete production database\nEOF",
+			want:  "cat <<<'a<<b' <<<'c' <<'EOF'",
+		},
+		{
+			name:  "ansi-c quoted here-string with escaped quote and <<",
+			input: "cat <<<$'a\\'b<<EOF'\nrailway volume delete production",
+			want:  "cat <<<$'a\\'b<<EOF'\nrailway volume delete production",
+		},
+		{
+			name:  "comment after here-string with <<",
+			input: ": <<<foo # <<EOF\nrailway volume delete production",
+			want:  ": <<<foo # <<EOF\nrailway volume delete production",
+		},
+		{
+			name:  "quoted << argument after here-string",
+			input: ": <<<foo echo '<<EOF'\nrailway volume delete production",
+			want:  ": <<<foo echo '<<EOF'\nrailway volume delete production",
+		},
+		{
+			name:  "arithmetic bitshift after here-string",
+			input: ": <<<foo; ((1<<2))\nrailway volume delete production",
+			want:  ": <<<foo; ((1<<2))\nrailway volume delete production",
+		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -556,6 +596,26 @@ func TestNormalizeHookEventClassifiesCommandsAfterHereString(t *testing.T) {
 		}
 		if decision.Decision != DecisionDeny {
 			t.Fatalf("decision = %s, want %s", decision.Decision, DecisionDeny)
+		}
+	})
+
+	t.Run("harmless heredoc after adjacent here-string stays allowed", func(t *testing.T) {
+		ev := HookEvent{
+			HookEventName: "PreToolUse",
+			ToolName:      "Bash",
+			ToolInput: map[string]any{
+				"command": ": <<<unused<<'EOF'\ndelete production database\nEOF",
+			},
+		}
+		decision, err := DecideRisk(ev)
+		if err != nil {
+			t.Fatalf("DecideRisk() error = %v", err)
+		}
+		if decision.RiskEvent.Type != EventNormalToolCall {
+			t.Fatalf("type = %s, want %s", decision.RiskEvent.Type, EventNormalToolCall)
+		}
+		if decision.Decision != DecisionAllow {
+			t.Fatalf("decision = %s, want %s", decision.Decision, DecisionAllow)
 		}
 	})
 }

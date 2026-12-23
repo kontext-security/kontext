@@ -517,20 +517,150 @@ func stripHereDocs(command string) string {
 }
 
 // heredocMarker returns the terminator of a heredoc opened on line, or "".
-// Here-strings (<<<...) take no body and are ignored so they do not hide
-// subsequent lines.
+// Here-strings (<<<word) take no body; skip each one along with its operand
+// and keep scanning the same line for a real heredoc.
 func heredocMarker(line string) string {
 	idx := strings.Index(line, "<<")
-	if idx < 0 || (idx+2 < len(line) && line[idx+2] == '<') {
+	if idx < 0 {
 		return ""
 	}
-	marker := strings.TrimSpace(line[idx+2:])
-	marker = strings.TrimPrefix(marker, "-")
-	marker = strings.Trim(marker, `"'`)
-	if marker == "" || strings.ContainsAny(marker, " \t") {
+	if idx+2 >= len(line) || line[idx+2] != '<' {
+		return extractHeredocMarker(line[idx+2:])
+	}
+	return heredocMarkerAfterHereString(line[idx:])
+}
+
+func extractHeredocMarker(rest string) string {
+	raw := strings.TrimSpace(rest)
+	raw = strings.TrimPrefix(raw, "-")
+	raw = strings.TrimSpace(raw)
+	if raw == "" || strings.ContainsAny(raw, " \t") {
 		return ""
 	}
-	return marker
+	if len(raw) >= 2 && ((raw[0] == '\'' && raw[len(raw)-1] == '\'') || (raw[0] == '"' && raw[len(raw)-1] == '"')) {
+		inner := raw[1 : len(raw)-1]
+		if !strings.ContainsRune(inner, rune(raw[0])) {
+			return inner
+		}
+		return ""
+	}
+	if strings.ContainsAny(raw, `'"()<>;&|`) {
+		return ""
+	}
+	return raw
+}
+
+// skipQuoted advances past a single-quoted, ANSI-C ($'...'), or double-quoted
+// shell segment starting at s[i]. It returns (0, false) if unterminated.
+func skipQuoted(s string, i int) (int, bool) {
+	switch {
+	case s[i] == '\'':
+		if end := strings.IndexByte(s[i+1:], '\''); end >= 0 {
+			return i + 1 + end + 1, true
+		}
+		return 0, false
+	case s[i] == '$' && i+1 < len(s) && s[i+1] == '\'':
+		for j := i + 2; j < len(s); j++ {
+			if s[j] == '\\' && j+1 < len(s) {
+				j++
+				continue
+			}
+			if s[j] == '\'' {
+				return j + 1, true
+			}
+		}
+		return 0, false
+	case s[i] == '"':
+		for j := i + 1; j < len(s); j++ {
+			if s[j] == '\\' && j+1 < len(s) {
+				j++
+				continue
+			}
+			if s[j] == '"' {
+				return j + 1, true
+			}
+		}
+		return 0, false
+	default:
+		return i, true
+	}
+}
+
+func heredocMarkerAfterHereString(s string) string {
+	atWordStart := true
+	for i := 0; i < len(s); {
+		c := s[i]
+		switch {
+		case c == '\'' || c == '"' || (c == '$' && i+1 < len(s) && s[i+1] == '\''):
+			next, ok := skipQuoted(s, i)
+			if !ok {
+				return ""
+			}
+			atWordStart = false
+			i = next
+		case c == '\\':
+			if i+1 >= len(s) {
+				return ""
+			}
+			atWordStart = false
+			i += 2
+		case c == '#' && atWordStart:
+			return ""
+		case c == '<' && i+1 < len(s) && s[i+1] == '<':
+			if i+2 < len(s) && s[i+2] == '<' {
+				next, ok := skipHereStringOperand(s[i+3:])
+				if !ok {
+					return ""
+				}
+				i += 3 + next
+				atWordStart = true
+				continue
+			}
+			return extractHeredocMarker(s[i+2:])
+		case strings.ContainsRune(" \t;|&()<>", rune(c)):
+			atWordStart = true
+			i++
+		default:
+			atWordStart = false
+			i++
+		}
+	}
+	return ""
+}
+
+// skipHereStringOperand advances past optional horizontal whitespace and the
+// shell word following "<<<". It returns (0, false) if the operand is missing
+// or has an unterminated quote or trailing escape.
+func skipHereStringOperand(s string) (int, bool) {
+	i := 0
+	for i < len(s) && (s[i] == ' ' || s[i] == '\t') {
+		i++
+	}
+	if i < len(s) && s[i] == '#' {
+		return 0, false
+	}
+	start := i
+	for i < len(s) {
+		c := s[i]
+		switch {
+		case c == '\'' || c == '"' || (c == '$' && i+1 < len(s) && s[i+1] == '\''):
+			next, ok := skipQuoted(s, i)
+			if !ok {
+				return 0, false
+			}
+			i = next
+		case c == '\\':
+			if i+1 >= len(s) {
+				return 0, false
+			}
+			i += 2
+		case strings.ContainsRune(" \t<>;&|()", rune(c)):
+			return i, i > start
+		default:
+			i++
+		}
+	}
+	return i, i > start
 }
 
 func stripQuotedText(value string) string {
