@@ -573,9 +573,9 @@ func stripHereDocsWithParser(command string, preserveHereStringCredentials bool)
 		type parsedHdoc struct {
 			redir         *syntax.Redirect
 			hasHereString bool
+			openEndLine   int
 		}
 		var hdocs []parsedHdoc
-		openerCount := make(map[int]int)
 		syntax.Walk(stmt, func(n syntax.Node) bool {
 			if r, ok := n.(*syntax.Redirect); ok && r != nil && (r.Op == syntax.Hdoc || r.Op == syntax.DashHdoc) {
 				return false
@@ -585,20 +585,32 @@ func stripHereDocsWithParser(command string, preserveHereStringCredentials bool)
 				return true
 			}
 			cmdHasHereString := false
+			openEndLine := 0
+			if s.Cmd != nil {
+				openEndLine = int(s.Cmd.End().Line())
+			}
 			for _, r := range s.Redirs {
+				if r == nil {
+					continue
+				}
 				if r.Op == syntax.WordHdoc {
 					cmdHasHereString = true
-					break
+				}
+				if r.Word != nil {
+					if line := int(r.Word.End().Line()); line > openEndLine {
+						openEndLine = line
+					}
 				}
 			}
 			for _, r := range s.Redirs {
-				if r.Op != syntax.Hdoc && r.Op != syntax.DashHdoc {
+				if r == nil || (r.Op != syntax.Hdoc && r.Op != syntax.DashHdoc) {
 					continue
 				}
-				hdocs = append(hdocs, parsedHdoc{redir: r, hasHereString: cmdHasHereString})
-				if r.Word != nil {
-					openerCount[int(r.Word.End().Line())-1]++
-				}
+				hdocs = append(hdocs, parsedHdoc{
+					redir:         r,
+					hasHereString: cmdHasHereString,
+					openEndLine:   openEndLine,
+				})
 			}
 			return true
 		})
@@ -609,8 +621,6 @@ func stripHereDocsWithParser(command string, preserveHereStringCredentials bool)
 			if r.Word == nil {
 				continue
 			}
-			openLine := int(r.Word.End().Line()) - 1
-			trailing := openerCount[openLine] == 1 && isTrailingHeredocRedirect(command, r)
 			if r.Hdoc != nil {
 				start := int(r.Hdoc.Pos().Line()) - 1
 				end := int(r.Hdoc.End().Line()) - 1
@@ -626,25 +636,31 @@ func stripHereDocsWithParser(command string, preserveHereStringCredentials bool)
 				if end+1 > stmtEndLine {
 					stmtEndLine = end + 1
 				}
-				if !trailing {
-					continue
-				}
 				if preserveHereStringCredentials && h.hasHereString {
 					continue
 				}
 				for i := start; i <= end; i++ {
 					skip[i] = true
 				}
-				if !preserveHereStringCredentials {
-					if execText := heredocExecutableText(r.Hdoc); execText != "" && openLine >= 0 && openLine < len(lines) {
-						appendedAfter[openLine] = append(appendedAfter[openLine], execText)
-					}
+				var execText string
+				if preserveHereStringCredentials {
+					execText = heredocCredentialText(r.Hdoc)
+				} else {
+					execText = heredocExecutableText(r.Hdoc)
+				}
+				// Attach after the heredoc terminator line so a multiline quote on
+				// the opening command line cannot swallow extracted substitutions.
+				if execText != "" && end >= 0 && end < len(lines) {
+					appendedAfter[end] = append(appendedAfter[end], execText)
 				}
 				continue
 			}
 			// Empty heredoc: strip its terminator line so quotes in the delimiter
 			// cannot leak into stripQuotedText.
 			start := int(r.Word.End().Line())
+			if h.openEndLine > start {
+				start = h.openEndLine
+			}
 			if cursor > start {
 				start = cursor
 			}
@@ -662,7 +678,7 @@ func stripHereDocsWithParser(command string, preserveHereStringCredentials bool)
 					if i+1 > stmtEndLine {
 						stmtEndLine = i + 1
 					}
-					if trailing && !(preserveHereStringCredentials && h.hasHereString) {
+					if !(preserveHereStringCredentials && h.hasHereString) {
 						skip[i] = true
 					}
 					break
@@ -708,19 +724,32 @@ func stripHereDocsWithParser(command string, preserveHereStringCredentials bool)
 	return strings.Join(out, "\n")
 }
 
-func isTrailingHeredocRedirect(command string, r *syntax.Redirect) bool {
-	if r.Word == nil {
-		return false
+// heredocCredentialText extracts raw printed syntax for executable expansions
+// inside an unquoted heredoc so credential detection sees commands and secret
+// variables that the shell evaluates while keeping literal heredoc lines stripped.
+func heredocCredentialText(hdoc *syntax.Word) string {
+	if hdoc == nil {
+		return ""
 	}
-	end := int(r.Word.End().Offset())
-	if end < 0 || end > len(command) {
-		return false
-	}
-	rest := command[end:]
-	if nl := strings.IndexByte(rest, '\n'); nl >= 0 {
-		rest = rest[:nl]
-	}
-	return strings.TrimSpace(rest) == ""
+	var parts []string
+	printer := syntax.NewPrinter()
+	syntax.Walk(hdoc, func(n syntax.Node) bool {
+		switch node := n.(type) {
+		case *syntax.CmdSubst, *syntax.ProcSubst, *syntax.ParamExp:
+			if isNilSyntaxNode(node) {
+				return false
+			}
+			var b strings.Builder
+			if err := printer.Print(&b, node); err == nil {
+				if s := strings.TrimSpace(b.String()); s != "" {
+					parts = append(parts, s)
+				}
+			}
+			return false
+		}
+		return true
+	})
+	return strings.Join(parts, "\n")
 }
 
 // heredocExecutableText extracts only unquoted executable command tokens from
@@ -858,6 +887,74 @@ func collectCmdSubstCommand(cmd syntax.Command, out *[]string) {
 	}
 }
 
+func appendSanitizedWordText(buf *strings.Builder, value string) {
+	for _, r := range value {
+		switch r {
+		case '\'', '"', '\\', '`':
+			continue
+		default:
+			buf.WriteRune(r)
+		}
+	}
+}
+
+func collectParamExpWord(w *syntax.Word, litBuf *strings.Builder, nested *[]string) {
+	if w == nil {
+		return
+	}
+	for _, part := range w.Parts {
+		switch p := part.(type) {
+		case *syntax.Lit:
+			appendSanitizedWordText(litBuf, p.Value)
+		case *syntax.SglQuoted:
+			appendSanitizedWordText(litBuf, p.Value)
+		case *syntax.DblQuoted:
+			for _, dp := range p.Parts {
+				switch d := dp.(type) {
+				case *syntax.Lit:
+					appendSanitizedWordText(litBuf, d.Value)
+				case *syntax.ParamExp:
+					collectParamExpText(d, litBuf, nested)
+				default:
+					collectHeredocSubstitutions(d, nested)
+				}
+			}
+		case *syntax.ParamExp:
+			collectParamExpText(p, litBuf, nested)
+		default:
+			collectHeredocSubstitutions(p, nested)
+		}
+	}
+}
+
+func collectParamExpText(p *syntax.ParamExp, litBuf *strings.Builder, nested *[]string) {
+	if p == nil {
+		return
+	}
+	if p.Index != nil {
+		collectHeredocSubstitutions(p.Index, nested)
+	}
+	if p.Slice != nil {
+		if p.Slice.Offset != nil {
+			collectHeredocSubstitutions(p.Slice.Offset, nested)
+		}
+		if p.Slice.Length != nil {
+			collectHeredocSubstitutions(p.Slice.Length, nested)
+		}
+	}
+	if p.Repl != nil {
+		if p.Repl.Orig != nil {
+			collectHeredocSubstitutions(p.Repl.Orig, nested)
+		}
+		if p.Repl.With != nil {
+			collectParamExpWord(p.Repl.With, litBuf, nested)
+		}
+	}
+	if p.Exp != nil && p.Exp.Word != nil {
+		collectParamExpWord(p.Exp.Word, litBuf, nested)
+	}
+}
+
 func collectExecutableWord(w *syntax.Word, out *[]string) {
 	if w == nil {
 		return
@@ -867,16 +964,22 @@ func collectExecutableWord(w *syntax.Word, out *[]string) {
 	for _, part := range w.Parts {
 		switch p := part.(type) {
 		case *syntax.Lit:
-			for _, r := range p.Value {
-				switch r {
-				case '\'', '"', '\\', '`':
-					continue
-				default:
-					litBuf.WriteRune(r)
-				}
-			}
+			appendSanitizedWordText(&litBuf, p.Value)
 		case *syntax.SglQuoted:
 			// Ignore literal quoted bytes.
+		case *syntax.DblQuoted:
+			for _, dp := range p.Parts {
+				switch d := dp.(type) {
+				case *syntax.Lit:
+					// Ignore literal quoted bytes.
+				case *syntax.ParamExp:
+					collectParamExpText(d, &litBuf, &nested)
+				default:
+					collectHeredocSubstitutions(d, &nested)
+				}
+			}
+		case *syntax.ParamExp:
+			collectParamExpText(p, &litBuf, &nested)
 		default:
 			collectHeredocSubstitutions(p, &nested)
 		}
