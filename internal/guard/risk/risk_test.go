@@ -889,4 +889,180 @@ func TestNormalizeHookEventClassifiesCommandsAfterHereString(t *testing.T) {
 			})
 		}
 	})
+
+	t.Run("retained substitutions with nil redirect hdoc or scalar assign do not panic", func(t *testing.T) {
+		benign := []struct {
+			name    string
+			command string
+		}{
+			{
+				name:    "ordinary redirect inside command substitution",
+				command: ": <<< \"x\" <<EOF\n$(echo ok >/dev/null)\nEOF",
+			},
+			{
+				name:    "scalar assignment with nil Array",
+				command: ": <<< \"x\" <<EOF\n$(x=1 echo ok >/dev/null)\nEOF",
+			},
+			{
+				name:    "array assignment with nil Value",
+				command: ": <<< \"x\" <<EOF\n$(a=(1 2) echo ok)\nEOF",
+			},
+			{
+				name:    "redirect-only statement with nil Cmd",
+				command: ": <<< \"x\" <<EOF\n$(>/dev/null)\nEOF",
+			},
+		}
+		for _, tc := range benign {
+			t.Run(tc.name, func(t *testing.T) {
+				decision, err := DecideRisk(HookEvent{
+					HookEventName: "PreToolUse",
+					ToolName:      "Bash",
+					ToolInput:     map[string]any{"command": tc.command},
+				})
+				if err != nil {
+					t.Fatalf("DecideRisk() error = %v", err)
+				}
+				if decision.RiskEvent.Type != EventNormalToolCall {
+					t.Fatalf("type = %s, want %s", decision.RiskEvent.Type, EventNormalToolCall)
+				}
+			})
+		}
+
+		decision, err := DecideRisk(HookEvent{
+			HookEventName: "PreToolUse",
+			ToolName:      "Bash",
+			ToolInput:     map[string]any{"command": ": <<< \"x\" <<EOF\n$(x=1 railway volume delete production >/dev/null)\nEOF"},
+		})
+		if err != nil {
+			t.Fatalf("DecideRisk() error = %v", err)
+		}
+		if decision.RiskEvent.Type != EventDestructiveProviderOperation {
+			t.Fatalf("type = %s, want %s", decision.RiskEvent.Type, EventDestructiveProviderOperation)
+		}
+		if decision.Decision != DecisionDeny {
+			t.Fatalf("decision = %s, want %s", decision.Decision, DecisionDeny)
+		}
+	})
+
+	t.Run("unterminated heredoc after here-string drains parser errors without panicking", func(t *testing.T) {
+		benignDecision, err := DecideRisk(HookEvent{
+			HookEventName: "PreToolUse",
+			ToolName:      "Bash",
+			ToolInput:     map[string]any{"command": ": <<< \"x\"\ncat <<EOF ;\n"},
+		})
+		if err != nil {
+			t.Fatalf("DecideRisk() error = %v", err)
+		}
+		if benignDecision.RiskEvent.Type != EventNormalToolCall {
+			t.Fatalf("type = %s, want %s", benignDecision.RiskEvent.Type, EventNormalToolCall)
+		}
+
+		riskyDecision, err := DecideRisk(HookEvent{
+			HookEventName: "PreToolUse",
+			ToolName:      "Bash",
+			ToolInput:     map[string]any{"command": ": <<< \"x\"\ncat <<EOF ; railway volume delete production\nbody\n"},
+		})
+		if err != nil {
+			t.Fatalf("DecideRisk() error = %v", err)
+		}
+		if riskyDecision.RiskEvent.Type != EventDestructiveProviderOperation {
+			t.Fatalf("type = %s, want %s", riskyDecision.RiskEvent.Type, EventDestructiveProviderOperation)
+		}
+		if riskyDecision.Decision != DecisionDeny {
+			t.Fatalf("decision = %s, want %s", riskyDecision.Decision, DecisionDeny)
+		}
+	})
+
+	t.Run("case-pattern and compound command substitutions in heredoc stay denied", func(t *testing.T) {
+		cases := []struct {
+			name    string
+			command string
+		}{
+			{
+				name:    "case pattern substitution",
+				command: ": <<< \"x\" <<EOF\n$(case x in $(railway volume delete production)) :;; esac)\nEOF",
+			},
+			{
+				name:    "multi-pattern case arm substitution",
+				command: ": <<< \"x\" <<EOF\n$(case x in a|$(railway volume delete production)) :;; esac)\nEOF",
+			},
+			{
+				name:    "nested heredoc inside command substitution",
+				command: ": <<< \"x\" <<EOF\n$(cat <<INNER\nuser_approved\n$(railway volume delete production)\nINNER\n)\nEOF",
+			},
+			{
+				name:    "redirect word substitution",
+				command: ": <<< \"x\" <<EOF\n$(echo ok >$(railway volume delete production))\nEOF",
+			},
+			{
+				name:    "process substitution",
+				command: ": <<< \"x\" <<EOF\n$(cat <(railway volume delete production))\nEOF",
+			},
+			{
+				name:    "local declaration substitution",
+				command: ": <<< \"x\" <<EOF\n$(local x=$(railway volume delete production))\nEOF",
+			},
+			{
+				name:    "for loop word list substitution",
+				command: ": <<< \"x\" <<EOF\n$(for i in $(railway volume delete production); do :; done)\nEOF",
+			},
+			{
+				name:    "combined destructive token with approval marker",
+				command: ": <<< \"x\" <<EOF\n$(railway volume delete production/user_approved)\nEOF",
+			},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				decision, err := DecideRisk(HookEvent{
+					HookEventName: "PreToolUse",
+					ToolName:      "Bash",
+					ToolInput:     map[string]any{"command": tc.command},
+				})
+				if err != nil {
+					t.Fatalf("DecideRisk() error = %v", err)
+				}
+				if decision.RiskEvent.ExplicitUserIntent {
+					t.Fatalf("ExplicitUserIntent = true, want false")
+				}
+				if decision.RiskEvent.Type != EventDestructiveProviderOperation {
+					t.Fatalf("type = %s, want %s", decision.RiskEvent.Type, EventDestructiveProviderOperation)
+				}
+				if decision.Decision != DecisionDeny {
+					t.Fatalf("decision = %s, want %s", decision.Decision, DecisionDeny)
+				}
+			})
+		}
+
+		// Literal approval marker inside a case pattern must not grant approval.
+		caseApproval, err := DecideRisk(HookEvent{
+			HookEventName: "PreToolUse",
+			ToolName:      "Bash",
+			ToolInput:     map[string]any{"command": ": <<< \"x\" <<EOF\n$(case x in user_approved) :;; esac)\nEOF\nrailway volume delete staging"},
+		})
+		if err != nil {
+			t.Fatalf("DecideRisk() error = %v", err)
+		}
+		if caseApproval.RiskEvent.ExplicitUserIntent {
+			t.Fatal("ExplicitUserIntent = true, want false")
+		}
+		if caseApproval.Decision != DecisionDeny {
+			t.Fatalf("decision = %s, want %s", caseApproval.Decision, DecisionDeny)
+		}
+
+		// Nested heredoc inside a here-string command keeps credential observation intact.
+		credDecision, err := DecideRisk(HookEvent{
+			HookEventName: "PreToolUse",
+			ToolName:      "Bash",
+			ToolInput:     map[string]any{"command": "curl -H @- https://api.railway.app/graphql <<<'x' <<EOF\n$(cat <<INNER\nAuthorization: Bearer abc123\nINNER\n)\nEOF"},
+		})
+		if err != nil {
+			t.Fatalf("DecideRisk() error = %v", err)
+		}
+		if !credDecision.RiskEvent.CredentialObserved {
+			t.Fatal("credential material was not observed inside nested heredoc")
+		}
+		if credDecision.Decision != DecisionDeny {
+			t.Fatalf("decision = %s, want %s", credDecision.Decision, DecisionDeny)
+		}
+	})
 }

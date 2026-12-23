@@ -2,13 +2,14 @@ package risk
 
 import (
 	"fmt"
-	"mvdan.cc/sh/v3/syntax"
 	"path/filepath"
+	"reflect"
 	"regexp"
 	"strings"
 	"unicode/utf8"
 
 	"github.com/kontext-security/kontext/internal/payloadcapture"
+	"mvdan.cc/sh/v3/syntax"
 )
 
 // credentialReference is a classification signal, not a redactor: it matches
@@ -16,6 +17,7 @@ import (
 var credentialReference = regexp.MustCompile(`(?i)(authorization\s*:|bearer\s+[a-z0-9._~+/=-]+|api[_-]?key\s*[=:]|secret\s*[=:]|token\s*[=:]|\$[A-Z0-9_]*(TOKEN|SECRET|API_KEY|ACCESS_KEY)[A-Z0-9_]*)`)
 var destructiveWord = regexp.MustCompile(`(?i)\b(delete|destroy|drop|truncate|wipe)\b`)
 var resourceWord = regexp.MustCompile(`(?i)\b(database|volume|backup|bucket|project|repo|repository|branch|deployment|namespace|secret)\b`)
+var explicitIntentMarker = regexp.MustCompile(`(?i)explicit_user_intent|user_approved|approved_by_user`)
 
 const (
 	maxCommandSummaryBytes        = 240
@@ -555,7 +557,19 @@ func stripHereDocsWithParser(command string, preserveHereStringCredentials bool)
 	appendedAfter := make(map[int][]string)
 	parsedThroughLine := 0
 	parser := syntax.NewParser(syntax.Variant(syntax.LangBash))
-	err := parser.Stmts(strings.NewReader(command), func(stmt *syntax.Stmt) bool {
+	var parseErr error
+	// Drain StmtsSeq without leaving early: the pinned mvdan parser can yield
+	// multiple errors for malformed heredocs, which makes Parser.Stmts panic.
+	for stmt, err := range parser.StmtsSeq(strings.NewReader(command)) {
+		if err != nil {
+			if parseErr == nil {
+				parseErr = err
+			}
+			continue
+		}
+		if stmt == nil {
+			continue
+		}
 		type parsedHdoc struct {
 			redir         *syntax.Redirect
 			hasHereString bool
@@ -563,8 +577,11 @@ func stripHereDocsWithParser(command string, preserveHereStringCredentials bool)
 		var hdocs []parsedHdoc
 		openerCount := make(map[int]int)
 		syntax.Walk(stmt, func(n syntax.Node) bool {
+			if r, ok := n.(*syntax.Redirect); ok && r != nil && (r.Op == syntax.Hdoc || r.Op == syntax.DashHdoc) {
+				return false
+			}
 			s, ok := n.(*syntax.Stmt)
-			if !ok {
+			if !ok || s == nil {
 				return true
 			}
 			cmdHasHereString := false
@@ -655,9 +672,8 @@ func stripHereDocsWithParser(command string, preserveHereStringCredentials bool)
 		if stmtEndLine > parsedThroughLine {
 			parsedThroughLine = stmtEndLine
 		}
-		return true
-	})
-	if err != nil && parsedThroughLine < len(lines) {
+	}
+	if parseErr != nil && parsedThroughLine < len(lines) {
 		// Strip only closed heredocs on non-here-string lines in an unparsed
 		// tail so a bad expansion inside a later heredoc cannot leak unbalanced
 		// quotes while unclosed heredocs and here-strings fail closed.
@@ -713,22 +729,37 @@ func isTrailingHeredocRedirect(command string, r *syntax.Redirect) bool {
 // excluded so stdin data cannot forge explicit user approval or unbalance
 // downstream quote stripping.
 func heredocExecutableText(hdoc *syntax.Word) string {
+	if hdoc == nil {
+		return ""
+	}
 	var words []string
 	collectHeredocSubstitutions(hdoc, &words)
 	return strings.Join(words, " ")
 }
 
+func isNilSyntaxNode(node syntax.Node) bool {
+	if node == nil {
+		return true
+	}
+	v := reflect.ValueOf(node)
+	return v.Kind() == reflect.Ptr && v.IsNil()
+}
+
 func collectHeredocSubstitutions(root syntax.Node, out *[]string) {
-	if root == nil {
+	if isNilSyntaxNode(root) {
 		return
 	}
 	syntax.Walk(root, func(n syntax.Node) bool {
 		switch node := n.(type) {
 		case *syntax.CmdSubst:
-			collectCmdSubstStmts(node.Stmts, out)
+			if node != nil {
+				collectCmdSubstStmts(node.Stmts, out)
+			}
 			return false
 		case *syntax.ProcSubst:
-			collectCmdSubstStmts(node.Stmts, out)
+			if node != nil {
+				collectCmdSubstStmts(node.Stmts, out)
+			}
 			return false
 		}
 		return true
@@ -741,23 +772,39 @@ func collectCmdSubstStmts(stmts []*syntax.Stmt, out *[]string) {
 			continue
 		}
 		for _, r := range stmt.Redirs {
-			collectHeredocSubstitutions(r.Word, out)
-			collectHeredocSubstitutions(r.Hdoc, out)
+			if r == nil {
+				continue
+			}
+			if r.Word != nil {
+				collectHeredocSubstitutions(r.Word, out)
+			}
+			if r.Hdoc != nil {
+				collectHeredocSubstitutions(r.Hdoc, out)
+			}
 		}
 		collectCmdSubstCommand(stmt.Cmd, out)
 	}
 }
 
 func collectCmdSubstCommand(cmd syntax.Command, out *[]string) {
-	if cmd == nil {
+	if isNilSyntaxNode(cmd) {
 		return
 	}
 	switch c := cmd.(type) {
 	case *syntax.CallExpr:
 		for _, a := range c.Assigns {
-			collectHeredocSubstitutions(a.Value, out)
-			collectHeredocSubstitutions(a.Array, out)
-			collectHeredocSubstitutions(a.Index, out)
+			if a == nil {
+				continue
+			}
+			if a.Value != nil {
+				collectHeredocSubstitutions(a.Value, out)
+			}
+			if a.Array != nil {
+				collectHeredocSubstitutions(a.Array, out)
+			}
+			if a.Index != nil {
+				collectHeredocSubstitutions(a.Index, out)
+			}
 		}
 		for _, arg := range c.Args {
 			collectExecutableWord(arg, out)
@@ -778,11 +825,23 @@ func collectCmdSubstCommand(cmd syntax.Command, out *[]string) {
 		collectCmdSubstStmts(c.Cond, out)
 		collectCmdSubstStmts(c.Do, out)
 	case *syntax.ForClause:
-		collectHeredocSubstitutions(c.Loop, out)
+		if c.Loop != nil {
+			collectHeredocSubstitutions(c.Loop, out)
+		}
 		collectCmdSubstStmts(c.Do, out)
 	case *syntax.CaseClause:
-		collectHeredocSubstitutions(c.Word, out)
+		if c.Word != nil {
+			collectHeredocSubstitutions(c.Word, out)
+		}
 		for _, item := range c.Items {
+			if item == nil {
+				continue
+			}
+			for _, pat := range item.Patterns {
+				if pat != nil {
+					collectHeredocSubstitutions(pat, out)
+				}
+			}
 			collectCmdSubstStmts(item.Stmts, out)
 		}
 	case *syntax.FuncDecl:
@@ -790,6 +849,9 @@ func collectCmdSubstCommand(cmd syntax.Command, out *[]string) {
 	case *syntax.TimeClause:
 		collectCmdSubstStmts([]*syntax.Stmt{c.Stmt}, out)
 	case *syntax.CoprocClause:
+		if c.Name != nil {
+			collectHeredocSubstitutions(c.Name, out)
+		}
 		collectCmdSubstStmts([]*syntax.Stmt{c.Stmt}, out)
 	default:
 		collectHeredocSubstitutions(cmd, out)
@@ -819,7 +881,7 @@ func collectExecutableWord(w *syntax.Word, out *[]string) {
 			collectHeredocSubstitutions(p, &nested)
 		}
 	}
-	if tok := strings.TrimSpace(litBuf.String()); tok != "" && !explicitIntent(strings.ToLower(tok)) {
+	if tok := strings.TrimSpace(explicitIntentMarker.ReplaceAllString(litBuf.String(), " ")); tok != "" {
 		*out = append(*out, tok)
 	}
 	*out = append(*out, nested...)
