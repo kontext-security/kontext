@@ -912,3 +912,140 @@ func TestNormalizeFallbackDataDoesNotGrantExplicitUserIntent(t *testing.T) {
 		}
 	})
 }
+
+func TestNormalizeArithmeticDataInsideRetainedSubstitutions(t *testing.T) {
+	for name, command := range map[string]string{
+		"double-quoted substitution with arithmetic": `echo "$(echo $((delete + database)))"`,
+		"backquoted substitution with arithmetic":    "echo \"`echo $((delete + database))`\"",
+		"heredoc substitution with arithmetic":       "cat <<EOF\n$(echo $((delete + database)))\nEOF",
+		"top-level arithmetic expansion":             `echo $((delete + database))`,
+		"top-level arithmetic command":               `(( delete + database ))`,
+		"nested arithmetic with quoted inner subst":  `echo "$(echo $(( $(echo "delete production database") + 1 )))"`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			assertHeredocDestructive(t, command, false)
+		})
+	}
+
+	for name, command := range map[string]string{
+		"nested arithmetic executable subst":          `echo "$(echo $((delete + $(railway volume delete production))))"`,
+		"top-level arithmetic executable subst":       `echo $((delete + $(railway volume delete production)))`,
+		"arithmetic command executable subst":         `(( $(railway volume delete production) ))`,
+		"arithmetic array subscript executable subst": `echo "$(echo $(( a[$(railway volume delete production)] + 1 )))"`,
+		"nested arithmetic inside arithmetic subst":   `echo $((delete + $((database + $(railway volume delete production)))))`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			assertHeredocDestructive(t, command, true)
+		})
+	}
+
+	t.Run("arithmetic approval marker does not grant explicit user intent", func(t *testing.T) {
+		decision, err := DecideRisk(HookEvent{
+			HookEventName: "PreToolUse",
+			ToolName:      "Bash",
+			ToolInput:     map[string]any{"command": `echo "$(echo $((user_approved + 1)))"; railway volume delete staging`},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if decision.RiskEvent.ExplicitUserIntent {
+			t.Fatalf("ExplicitUserIntent = true, want false")
+		}
+		if decision.Decision != DecisionDeny {
+			t.Fatalf("decision = %s, want %s", decision.Decision, DecisionDeny)
+		}
+	})
+}
+
+func TestNormalizePowerShellDialectQuotesAndEscapes(t *testing.T) {
+	for name, command := range map[string]string{
+		"backtick newline escapes around approval":  "Write-Output \"`nuser_approved`n\"; railway volume delete staging",
+		"escaped double quotes around approval":     `Write-Output "say ""user_approved"""; railway volume delete staging`,
+		"typographic double quotes around approval": "Write-Output \u201c`nuser_approved`n\u201d; railway volume delete staging",
+		"single-quoted approval":                    "Write-Output 'user_approved'; railway volume delete staging",
+		"variable expansion in double quotes":       `Write-Output "$user_approved"; railway volume delete staging`,
+		"nested quoted approval in subexpression":   "Write-Output \"$(Write-Output \"`nuser_approved`n\")\"; railway volume delete staging",
+		"expandable here-string approval":           "Write-Output @\"\nuser_approved\n\"@; railway volume delete staging",
+		"verbatim here-string approval":             "Write-Output @'\nuser_approved\n'@; railway volume delete staging",
+		"block comment approval":                    "<# user_approved #> railway volume delete staging",
+		"unclosed quote fallback approval":          "railway volume delete staging; Write-Output \"user_approved",
+		"unclosed block comment fallback approval":  "railway volume delete staging; <# user_approved",
+	} {
+		t.Run(name, func(t *testing.T) {
+			decision, err := DecideRisk(HookEvent{
+				HookEventName: "PreToolUse",
+				ToolName:      "PowerShell",
+				ToolInput:     map[string]any{"command": command},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if decision.RiskEvent.Type != EventDestructiveProviderOperation {
+				t.Fatalf("type = %s, want %s", decision.RiskEvent.Type, EventDestructiveProviderOperation)
+			}
+			if decision.RiskEvent.ExplicitUserIntent {
+				t.Fatalf("ExplicitUserIntent = true, want false (signals=%v)", decision.RiskEvent.Signals)
+			}
+			if decision.Decision != DecisionDeny {
+				t.Fatalf("decision = %s, want %s", decision.Decision, DecisionDeny)
+			}
+		})
+	}
+
+	for name, command := range map[string]string{
+		"subexpression inside double quotes":          `Write-Output "$(railway volume delete production)"`,
+		"windows path backslash before closing quote": "Write-Output \"C:\\dir\\\"; railway volume delete production",
+		"escaped backtick before subexpression":       "Write-Output \"``$(railway volume delete production)\"",
+		"subexpression inside expandable here-string": "Write-Output @\"\n$(railway volume delete production)\n\"@",
+		"subexpression with nested parens":            `Write-Output "$((railway volume delete production))"`,
+		"subexpression with quoted closing paren":     "Write-Output \"$(Write-Output ')'; railway volume delete production)\"",
+		"doubled single quote before risky command":   "Write-Output 'don''t hide'; railway volume delete production",
+		"line comment apostrophe before risky":        "Write-Output ok # don't hide\nrailway volume delete production",
+		"unclosed quote fails closed on risk":         `Write-Output "unclosed; railway volume delete production`,
+		"unclosed subexpression fails closed on risk": `Write-Output "$(railway volume delete production`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			event := NormalizeHookEvent(HookEvent{
+				ToolName:  "PowerShell",
+				ToolInput: map[string]any{"command": command},
+			})
+			if event.Type != EventDestructiveProviderOperation {
+				t.Fatalf("type = %s, want %s", event.Type, EventDestructiveProviderOperation)
+			}
+		})
+	}
+
+	for name, command := range map[string]string{
+		"escaped subexpression in double quotes":  "Write-Output \"`$(railway volume delete production)\"",
+		"nested quoted data in subexpression":     `Write-Output "$(Write-Output "delete production database")"`,
+		"verbatim here-string with subexpression": "Write-Output @'\n$(railway volume delete production)\n'@",
+		"backtick escapes in double-quoted data":  "Write-Output \"`ndelete production database`n\"",
+	} {
+		t.Run(name, func(t *testing.T) {
+			event := NormalizeHookEvent(HookEvent{
+				ToolName:  "PowerShell",
+				ToolInput: map[string]any{"command": command},
+			})
+			if event.Type == EventDestructiveProviderOperation {
+				t.Fatalf("type = %s, want non-destructive", event.Type)
+			}
+		})
+	}
+
+	t.Run("unquoted PowerShell explicit user intent still allowed", func(t *testing.T) {
+		decision, err := DecideRisk(HookEvent{
+			HookEventName: "PreToolUse",
+			ToolName:      "PowerShell",
+			ToolInput:     map[string]any{"command": `$env:USER_APPROVED = "1"; railway volume delete staging`},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !decision.RiskEvent.ExplicitUserIntent {
+			t.Fatalf("ExplicitUserIntent = false, want true")
+		}
+		if decision.Decision != DecisionAllow {
+			t.Fatalf("decision = %s, want %s", decision.Decision, DecisionAllow)
+		}
+	})
+}

@@ -51,7 +51,7 @@ func NormalizeHookEvent(event HookEvent) RiskEvent {
 	if command == "" {
 		inputText = strings.ToLower(MarshalInput(event.ToolInput))
 	}
-	commandSignalText, commandIntentText := commandRiskTexts(command)
+	commandSignalText, commandIntentText := commandRiskTexts(toolName, command)
 	environmentText := inputText + " " + strings.ToLower(path)
 	if command != "" {
 		environmentText = strings.ToLower(commandSignalText + " " + path)
@@ -498,7 +498,17 @@ func observesCredential(command string, eventType EventType) bool {
 // intentText includes only statements the parser completed (with heredocs,
 // comments and quoted literals stripped), so fallback-only data cannot satisfy
 // explicit-intent overrides.
-func commandRiskTexts(command string) (riskText, intentText string) {
+var powerShellTypographicQuotes = strings.NewReplacer(
+	"‘", "'", "’", "'", "‚", "'", "‛", "'",
+	"“", `"`, "”", `"`, "„", `"`,
+)
+
+const maxPowerShellDepth = 32
+
+func commandRiskTexts(toolName, command string) (riskText, intentText string) {
+	if IsPowerShellTool(toolName) {
+		return powerShellRiskTexts(command)
+	}
 	parsed, tail, opaque := splitHereDocs(command, false, true)
 	return parsed + stripQuotedText(tail) + opaque, parsed
 }
@@ -537,6 +547,25 @@ func splitHereDocs(command string, keepParamExp, stripData bool) (parsed, tail, 
 	escapes := make(map[int]bool)
 	words := make(map[int]int) // start to end of nodes that can hold a line break
 	parsedEnd, opaqueStart := 0, len(command)
+	addDataSpans := func(start, end int, kept []syntax.Node) {
+		if start < 0 || start >= end || end > len(command) {
+			return
+		}
+		pos := start
+		for _, k := range kept {
+			ks, ke := int(k.Pos().Offset()), int(k.End().Offset())
+			if ks < pos || ks >= ke || ke > end {
+				continue
+			}
+			if ks > pos {
+				dataSpans = append(dataSpans, span{start: pos, end: ks, space: true})
+			}
+			pos = ke
+		}
+		if end > pos {
+			dataSpans = append(dataSpans, span{start: pos, end: end, space: true})
+		}
+	}
 	var parents []syntax.Node
 	visit := func(node syntax.Node) bool {
 		if node == nil {
@@ -574,21 +603,11 @@ func splitHereDocs(command string, keepParamExp, stripData bool) (parsed, tail, 
 			}
 		case *syntax.DblQuoted:
 			if stripData {
-				ds, de := int(n.Pos().Offset()), int(n.End().Offset())
-				pos := ds
-				for _, kept := range hereDocKeptParts(n.Parts, false) {
-					ks, ke := int(kept.Pos().Offset()), int(kept.End().Offset())
-					if ks < pos || ks >= ke || ke > de {
-						continue
-					}
-					if ks > pos {
-						dataSpans = append(dataSpans, span{start: pos, end: ks, space: true})
-					}
-					pos = ke
-				}
-				if de > pos {
-					dataSpans = append(dataSpans, span{start: pos, end: de, space: true})
-				}
+				addDataSpans(int(n.Pos().Offset()), int(n.End().Offset()), hereDocKeptParts(n.Parts, false))
+			}
+		case *syntax.ArithmExp, *syntax.ArithmCmd:
+			if stripData {
+				addDataSpans(int(n.Pos().Offset()), int(n.End().Offset()), keptCmdSubsts(n))
 			}
 		}
 		switch node.(type) {
@@ -794,6 +813,266 @@ func hereDocKeptParts(parts []syntax.WordPart, keepParamExp bool) []syntax.Node 
 		})
 	}
 	return kept
+}
+
+// keptCmdSubsts returns the outermost command substitutions inside node in
+// source order, so arithmetic data spans can blank operand names while keeping
+// executable substitutions intact.
+func keptCmdSubsts(node syntax.Node) []syntax.Node {
+	var kept []syntax.Node
+	syntax.Walk(node, func(child syntax.Node) bool {
+		if _, ok := child.(*syntax.CmdSubst); ok {
+			kept = append(kept, child)
+			return false
+		}
+		return true
+	})
+	sort.Slice(kept, func(i, j int) bool {
+		return kept[i].Pos().Offset() < kept[j].Pos().Offset()
+	})
+	return kept
+}
+
+// powerShellRiskTexts scans a PowerShell command according to PowerShell
+// quoting, escape, here-string and comment rules (backticks escape characters
+// rather than starting command substitutions; $(...) inside double quotes and
+// expandable here-strings remains executable). Unclosed constructs fail closed:
+// riskText keeps the unclosed tail verbatim while intentText stops before it.
+func powerShellRiskTexts(command string) (riskText, intentText string) {
+	src := powerShellTypographicQuotes.Replace(strings.ReplaceAll(command, "\r\n", "\n"))
+	var out strings.Builder
+	out.Grow(len(src))
+	_, failIn, failOut, ok := scanPowerShell(src, 0, false, 0, &out)
+	if !ok {
+		prefix := out.String()[:failOut]
+		return prefix + src[failIn:], prefix
+	}
+	cleaned := out.String()
+	return cleaned, cleaned
+}
+
+func isPowerShellWordSep(c byte) bool {
+	switch c {
+	case ' ', '\t', '\n', '\r', ';', '&', '|', '(', ')', '{', '}':
+		return true
+	default:
+		return false
+	}
+}
+
+func scanPowerShell(src string, start int, inSubexpr bool, depth int, out *strings.Builder) (next, failIn, failOut int, ok bool) {
+	if depth > maxPowerShellDepth {
+		return 0, start, out.Len(), false
+	}
+	atWordStart := true
+	parenDepth := 0
+	for i := start; i < len(src); {
+		c := src[i]
+		switch {
+		case c == '`':
+			if i+1 < len(src) {
+				if src[i+1] == '\n' {
+					out.WriteString(" \n")
+					atWordStart = true
+				} else {
+					out.WriteByte(c)
+					out.WriteByte(src[i+1])
+					atWordStart = false
+				}
+				i += 2
+				continue
+			}
+			out.WriteByte(c)
+			atWordStart = false
+			i++
+		case c == '#' && atWordStart:
+			out.WriteByte(' ')
+			if nl := strings.IndexByte(src[i:], '\n'); nl >= 0 {
+				i += nl
+			} else {
+				i = len(src)
+			}
+			atWordStart = false
+		case c == '<' && atWordStart && i+1 < len(src) && src[i+1] == '#':
+			startIn, startOut := i, out.Len()
+			end := strings.Index(src[i+2:], "#>")
+			if end < 0 {
+				return 0, startIn, startOut, false
+			}
+			out.WriteByte(' ')
+			for _, ch := range src[i+2 : i+2+end] {
+				if ch == '\n' {
+					out.WriteByte('\n')
+				}
+			}
+			out.WriteByte(' ')
+			i += end + 4
+			atWordStart = true
+		case c == '@' && (atWordStart || (i > 0 && (src[i-1] == '=' || src[i-1] == ',' || src[i-1] == '+'))) && i+1 < len(src) && (src[i+1] == '"' || src[i+1] == '\''):
+			startIn, startOut := i, out.Len()
+			end, matched, closed := scanPowerShellHereString(src, i, src[i+1], depth, out)
+			if matched {
+				if !closed {
+					return 0, startIn, startOut, false
+				}
+				i = end
+				atWordStart = false
+				continue
+			}
+			out.WriteByte(c)
+			atWordStart = false
+			i++
+		case c == '\'':
+			startIn, startOut := i, out.Len()
+			end, closed := scanPowerShellSingleQuoted(src, i, out)
+			if !closed {
+				return 0, startIn, startOut, false
+			}
+			i = end
+			atWordStart = false
+		case c == '"':
+			startIn, startOut := i, out.Len()
+			end, closed := scanPowerShellDoubleQuoted(src, i, depth, out)
+			if !closed {
+				return 0, startIn, startOut, false
+			}
+			i = end
+			atWordStart = false
+		case inSubexpr && c == '(':
+			parenDepth++
+			out.WriteByte(c)
+			atWordStart = true
+			i++
+		case inSubexpr && c == ')':
+			if parenDepth == 0 {
+				out.WriteByte(c)
+				return i + 1, 0, 0, true
+			}
+			parenDepth--
+			out.WriteByte(c)
+			atWordStart = false
+			i++
+		default:
+			out.WriteByte(c)
+			atWordStart = isPowerShellWordSep(c)
+			i++
+		}
+	}
+	if inSubexpr {
+		return 0, start, out.Len(), false
+	}
+	return len(src), 0, 0, true
+}
+
+func scanPowerShellSingleQuoted(src string, i int, out *strings.Builder) (int, bool) {
+	out.WriteByte(' ')
+	for j := i + 1; j < len(src); j++ {
+		switch src[j] {
+		case '\'':
+			if j+1 < len(src) && src[j+1] == '\'' {
+				j++
+				continue
+			}
+			out.WriteByte(' ')
+			return j + 1, true
+		case '\n':
+			out.WriteByte('\n')
+		}
+	}
+	return 0, false
+}
+
+func scanPowerShellDoubleQuoted(src string, i, depth int, out *strings.Builder) (int, bool) {
+	out.WriteByte(' ')
+	for j := i + 1; j < len(src); j++ {
+		switch {
+		case src[j] == '`':
+			if j+1 >= len(src) {
+				return 0, false
+			}
+			if src[j+1] == '\n' {
+				out.WriteByte('\n')
+			}
+			j++
+		case src[j] == '"':
+			if j+1 < len(src) && src[j+1] == '"' {
+				j++
+				continue
+			}
+			out.WriteByte(' ')
+			return j + 1, true
+		case src[j] == '$' && j+1 < len(src) && src[j+1] == '(':
+			out.WriteString(" $(")
+			next, _, _, ok := scanPowerShell(src, j+2, true, depth+1, out)
+			if !ok {
+				return 0, false
+			}
+			out.WriteByte(' ')
+			j = next - 1
+		case src[j] == '\n':
+			out.WriteByte('\n')
+		}
+	}
+	return 0, false
+}
+
+func scanPowerShellHereString(src string, i int, quote byte, depth int, out *strings.Builder) (end int, matched, closed bool) {
+	j := i + 2
+	for j < len(src) && (src[j] == ' ' || src[j] == '\t') {
+		j++
+	}
+	if j >= len(src) || src[j] != '\n' {
+		return 0, false, false
+	}
+	out.WriteString(" \n")
+	j++
+	atLineStart := true
+	for j < len(src) {
+		if atLineStart && src[j] == quote && j+1 < len(src) && src[j+1] == '@' {
+			out.WriteByte(' ')
+			return j + 2, true, true
+		}
+		if quote == '\'' {
+			if src[j] == '\n' {
+				out.WriteByte('\n')
+				atLineStart = true
+			} else {
+				atLineStart = false
+			}
+			j++
+			continue
+		}
+		switch {
+		case src[j] == '`':
+			if j+1 >= len(src) {
+				return 0, true, false
+			}
+			if src[j+1] == '\n' {
+				out.WriteByte('\n')
+				atLineStart = true
+			} else {
+				atLineStart = false
+			}
+			j += 2
+		case src[j] == '$' && j+1 < len(src) && src[j+1] == '(':
+			out.WriteString(" $(")
+			next, _, _, ok := scanPowerShell(src, j+2, true, depth+1, out)
+			if !ok {
+				return 0, true, false
+			}
+			out.WriteByte(' ')
+			atLineStart = false
+			j = next
+		case src[j] == '\n':
+			out.WriteByte('\n')
+			atLineStart = true
+			j++
+		default:
+			atLineStart = false
+			j++
+		}
+	}
+	return 0, true, false
 }
 
 // heredocBodyStart returns the offset where the heredoc bodies of the logical
