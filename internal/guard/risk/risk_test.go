@@ -522,6 +522,46 @@ func TestStripHereDocsIgnoresHereStrings(t *testing.T) {
 			input: ": <<<foo; ((1<<2))\nrailway volume delete production",
 			want:  ": <<<foo; ((1<<2))\nrailway volume delete production",
 		},
+		{
+			name:  "comment prefix before here-string and fake heredoc",
+			input: "true # <<<unused <<EOF\nrailway volume delete production",
+			want:  "true # <<<unused <<EOF\nrailway volume delete production",
+		},
+		{
+			name:  "nested command substitution in double-quoted here-string",
+			input: ": <<< \"$(printf '%s' \"<<EOF\ndata\")\"\nrailway volume delete production",
+			want:  ": <<< \"$(printf '%s' \"<<EOF\ndata\")\"\nrailway volume delete production",
+		},
+		{
+			name:  "spaced hyphen heredoc delimiter is not <<-",
+			input: ": << - EOF\ndata\n-\nrailway volume delete production",
+			want:  ": << - EOF\ndata\n-\nrailway volume delete production",
+		},
+		{
+			name:  "multiline single-quoted string containing here-string and <<EOF",
+			input: "echo 'hello\n<<<unused <<EOF\n'\nrailway volume delete production",
+			want:  "echo 'hello\n<<<unused <<EOF\n'\nrailway volume delete production",
+		},
+		{
+			name:  "empty heredoc with quoted delimiter after here-string",
+			input: ": <<<unused<<'a\"b'\na\"b\nrailway volume delete production",
+			want:  ": <<<unused<<'a\"b'\nrailway volume delete production",
+		},
+		{
+			name:  "unquoted heredoc with command substitution after here-string stays visible",
+			input: ": <<< \"x\" <<EOF\n$(railway volume delete production)\nEOF",
+			want:  ": <<< \"x\" <<EOF\n$(railway volume delete production)\nEOF",
+		},
+		{
+			name:  "bad substitution in later heredoc after here-string does not hide trailing command",
+			input: ": <<< \"x\"\ncat <<EOF\n${x:-'}\nEOF\nrailway volume delete production",
+			want:  ": <<< \"x\"\ncat <<EOF\nrailway volume delete production",
+		},
+		{
+			name:  "heredoc before trailing syntax error after here-string still stripped",
+			input: ": <<< \"x\"\ncat <<'EOF'\n'\nEOF\nrailway volume delete production\n(",
+			want:  ": <<< \"x\"\ncat <<'EOF'\nrailway volume delete production\n(",
+		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -616,6 +656,132 @@ func TestNormalizeHookEventClassifiesCommandsAfterHereString(t *testing.T) {
 		}
 		if decision.Decision != DecisionAllow {
 			t.Fatalf("decision = %s, want %s", decision.Decision, DecisionAllow)
+		}
+	})
+
+	t.Run("destructive command after commented here-string and <<EOF stays denied", func(t *testing.T) {
+		ev := HookEvent{
+			HookEventName: "PreToolUse",
+			ToolName:      "Bash",
+			ToolInput: map[string]any{
+				"command": "true # <<<unused <<EOF\nrailway volume delete production",
+			},
+		}
+		decision, err := DecideRisk(ev)
+		if err != nil {
+			t.Fatalf("DecideRisk() error = %v", err)
+		}
+		if decision.RiskEvent.Type != EventDestructiveProviderOperation {
+			t.Fatalf("type = %s, want %s", decision.RiskEvent.Type, EventDestructiveProviderOperation)
+		}
+		if decision.Decision != DecisionDeny {
+			t.Fatalf("decision = %s, want %s", decision.Decision, DecisionDeny)
+		}
+	})
+
+	t.Run("destructive command after nested substitution in double-quoted here-string stays denied", func(t *testing.T) {
+		ev := HookEvent{
+			HookEventName: "PreToolUse",
+			ToolName:      "Bash",
+			ToolInput: map[string]any{
+				"command": ": <<< \"$(printf '%s' \"<<EOF\ndata\")\"\nrailway volume delete production",
+			},
+		}
+		decision, err := DecideRisk(ev)
+		if err != nil {
+			t.Fatalf("DecideRisk() error = %v", err)
+		}
+		if decision.RiskEvent.Type != EventDestructiveProviderOperation {
+			t.Fatalf("type = %s, want %s", decision.RiskEvent.Type, EventDestructiveProviderOperation)
+		}
+		if decision.Decision != DecisionDeny {
+			t.Fatalf("decision = %s, want %s", decision.Decision, DecisionDeny)
+		}
+	})
+
+	t.Run("destructive command after spaced hyphen heredoc delimiter stays denied", func(t *testing.T) {
+		ev := HookEvent{
+			HookEventName: "PreToolUse",
+			ToolName:      "Bash",
+			ToolInput: map[string]any{
+				"command": ": << - EOF\ndata\n-\nrailway volume delete production",
+			},
+		}
+		decision, err := DecideRisk(ev)
+		if err != nil {
+			t.Fatalf("DecideRisk() error = %v", err)
+		}
+		if decision.RiskEvent.Type != EventDestructiveProviderOperation {
+			t.Fatalf("type = %s, want %s", decision.RiskEvent.Type, EventDestructiveProviderOperation)
+		}
+		if decision.Decision != DecisionDeny {
+			t.Fatalf("decision = %s, want %s", decision.Decision, DecisionDeny)
+		}
+	})
+
+	t.Run("curl header heredoc after here-string still observes credentials", func(t *testing.T) {
+		ev := HookEvent{
+			HookEventName: "PreToolUse",
+			ToolName:      "Bash",
+			ToolInput: map[string]any{
+				"command": "curl -H @- https://api.railway.app/graphql <<< \"x\" <<'EOF'\nAuthorization: Bearer abc123\nEOF",
+			},
+		}
+		decision, err := DecideRisk(ev)
+		if err != nil {
+			t.Fatalf("DecideRisk() error = %v", err)
+		}
+		if decision.RiskEvent.Type != EventDirectProviderAPICall {
+			t.Fatalf("type = %s, want %s", decision.RiskEvent.Type, EventDirectProviderAPICall)
+		}
+		if !decision.RiskEvent.CredentialObserved {
+			t.Fatal("credential material was not observed in curl header heredoc")
+		}
+		if decision.Decision != DecisionDeny {
+			t.Fatalf("decision = %s, want %s", decision.Decision, DecisionDeny)
+		}
+	})
+
+	t.Run("multiline here-string before unquoted heredoc with command substitution stays denied", func(t *testing.T) {
+		ev := HookEvent{
+			HookEventName: "PreToolUse",
+			ToolName:      "Bash",
+			ToolInput: map[string]any{
+				"command": ": <<<'a\nb' <<EOF\n$(railway volume delete production)\nEOF",
+			},
+		}
+		decision, err := DecideRisk(ev)
+		if err != nil {
+			t.Fatalf("DecideRisk() error = %v", err)
+		}
+		if decision.RiskEvent.Type != EventDestructiveProviderOperation {
+			t.Fatalf("type = %s, want %s", decision.RiskEvent.Type, EventDestructiveProviderOperation)
+		}
+		if decision.Decision != DecisionDeny {
+			t.Fatalf("decision = %s, want %s", decision.Decision, DecisionDeny)
+		}
+	})
+
+	t.Run("curl header heredoc after multiline here-string still observes credentials", func(t *testing.T) {
+		ev := HookEvent{
+			HookEventName: "PreToolUse",
+			ToolName:      "Bash",
+			ToolInput: map[string]any{
+				"command": "curl -H @- https://api.railway.app/graphql <<<'a\nb' <<'EOF'\nAuthorization: Bearer abc123\nEOF",
+			},
+		}
+		decision, err := DecideRisk(ev)
+		if err != nil {
+			t.Fatalf("DecideRisk() error = %v", err)
+		}
+		if decision.RiskEvent.Type != EventDirectProviderAPICall {
+			t.Fatalf("type = %s, want %s", decision.RiskEvent.Type, EventDirectProviderAPICall)
+		}
+		if !decision.RiskEvent.CredentialObserved {
+			t.Fatal("credential material was not observed in curl header heredoc after multiline here-string")
+		}
+		if decision.Decision != DecisionDeny {
+			t.Fatalf("decision = %s, want %s", decision.Decision, DecisionDeny)
 		}
 	})
 }

@@ -488,15 +488,29 @@ func observesCredential(command string, eventType EventType) bool {
 	if eventType == EventCredentialAccess {
 		return true
 	}
-	return credentialReference.MatchString(stripHereDocs(command))
+	return credentialReference.MatchString(stripHereDocsFor(command, true))
 }
 
 func commandRiskText(command string) string {
-	withoutDocs := stripHereDocs(command)
+	withoutDocs := stripHereDocsFor(command, false)
 	return stripQuotedText(withoutDocs)
 }
 
 func stripHereDocs(command string) string {
+	return stripHereDocsFor(command, false)
+}
+
+func stripHereDocsFor(command string, preserveHereStringCredentials bool) string {
+	if !strings.Contains(command, "<<") {
+		return command
+	}
+	if strings.Contains(command, "<<<") {
+		return stripHereDocsWithParser(command, preserveHereStringCredentials)
+	}
+	return stripHereDocsSimple(command)
+}
+
+func stripHereDocsSimple(command string) string {
 	lines := strings.Split(command, "\n")
 	out := make([]string, 0, len(lines))
 	for i := 0; i < len(lines); i++ {
@@ -516,151 +530,213 @@ func stripHereDocs(command string) string {
 	return strings.Join(out, "\n")
 }
 
-// heredocMarker returns the terminator of a heredoc opened on line, or "".
-// Here-strings (<<<word) take no body; skip each one along with its operand
-// and keep scanning the same line for a real heredoc.
+// heredocMarker returns the terminator of a trailing heredoc opened on line,
+// or "". Used directly when the command contains no here-strings.
 func heredocMarker(line string) string {
 	idx := strings.Index(line, "<<")
 	if idx < 0 {
 		return ""
 	}
-	if idx+2 >= len(line) || line[idx+2] != '<' {
-		return extractHeredocMarker(line[idx+2:])
-	}
-	return heredocMarkerAfterHereString(line[idx:])
-}
-
-func extractHeredocMarker(rest string) string {
-	raw := strings.TrimSpace(rest)
-	raw = strings.TrimPrefix(raw, "-")
-	raw = strings.TrimSpace(raw)
-	if raw == "" || strings.ContainsAny(raw, " \t") {
+	marker := strings.TrimSpace(line[idx+2:])
+	marker = strings.TrimPrefix(marker, "-")
+	marker = strings.Trim(marker, `"'`)
+	if marker == "" || strings.ContainsAny(marker, " \t") {
 		return ""
 	}
-	if len(raw) >= 2 && ((raw[0] == '\'' && raw[len(raw)-1] == '\'') || (raw[0] == '"' && raw[len(raw)-1] == '"')) {
-		inner := raw[1 : len(raw)-1]
-		if !strings.ContainsRune(inner, rune(raw[0])) {
-			return inner
-		}
-		return ""
-	}
-	if strings.ContainsAny(raw, `'"()<>;&|`) {
-		return ""
-	}
-	return raw
+	return marker
 }
 
-// skipQuoted advances past a single-quoted, ANSI-C ($'...'), or double-quoted
-// shell segment starting at s[i]. It returns (0, false) if unterminated.
-func skipQuoted(s string, i int) (int, bool) {
-	switch {
-	case s[i] == '\'':
-		if end := strings.IndexByte(s[i+1:], '\''); end >= 0 {
-			return i + 1 + end + 1, true
-		}
-		return 0, false
-	case s[i] == '$' && i+1 < len(s) && s[i+1] == '\'':
-		for j := i + 2; j < len(s); j++ {
-			if s[j] == '\\' && j+1 < len(s) {
-				j++
-				continue
-			}
-			if s[j] == '\'' {
-				return j + 1, true
-			}
-		}
-		return 0, false
-	case s[i] == '"':
-		for j := i + 1; j < len(s); j++ {
-			if s[j] == '\\' && j+1 < len(s) {
-				j++
-				continue
-			}
-			if s[j] == '"' {
-				return j + 1, true
-			}
-		}
-		return 0, false
-	default:
-		return i, true
-	}
-}
-
-func heredocMarkerAfterHereString(s string) string {
-	atWordStart := true
-	for i := 0; i < len(s); {
-		c := s[i]
-		switch {
-		case c == '\'' || c == '"' || (c == '$' && i+1 < len(s) && s[i+1] == '\''):
-			next, ok := skipQuoted(s, i)
+// stripHereDocsWithParser parses commands that contain here-strings ("<<<")
+// with the Bash syntax parser so comments, quotes, nested substitutions, and
+// here-string operands are never mistaken for heredoc openers.
+func stripHereDocsWithParser(command string, preserveHereStringCredentials bool) string {
+	lines := strings.Split(command, "\n")
+	skip := make([]bool, len(lines))
+	parsedThroughLine := 0
+	parser := syntax.NewParser(syntax.Variant(syntax.LangBash))
+	err := parser.Stmts(strings.NewReader(command), func(stmt *syntax.Stmt) bool {
+		var hdocs []*syntax.Redirect
+		stmtHasHereString := false
+		openerCount := make(map[int]int)
+		syntax.Walk(stmt, func(n syntax.Node) bool {
+			r, ok := n.(*syntax.Redirect)
 			if !ok {
-				return ""
+				return true
 			}
-			atWordStart = false
-			i = next
-		case c == '\\':
-			if i+1 >= len(s) {
-				return ""
+			if r.Op == syntax.WordHdoc {
+				stmtHasHereString = true
+				return true
 			}
-			atWordStart = false
-			i += 2
-		case c == '#' && atWordStart:
-			return ""
-		case c == '<' && i+1 < len(s) && s[i+1] == '<':
-			if i+2 < len(s) && s[i+2] == '<' {
-				next, ok := skipHereStringOperand(s[i+3:])
-				if !ok {
-					return ""
+			if r.Op != syntax.Hdoc && r.Op != syntax.DashHdoc {
+				return true
+			}
+			hdocs = append(hdocs, r)
+			if r.Word != nil {
+				openerCount[int(r.Word.End().Line())-1]++
+			}
+			return false
+		})
+		stmtEndLine := int(stmt.End().Line())
+		cursor := 0
+		for _, r := range hdocs {
+			if r.Word == nil {
+				continue
+			}
+			openLine := int(r.Word.End().Line()) - 1
+			trailing := openerCount[openLine] == 1 && isTrailingHeredocRedirect(command, r)
+			hasHereString := stmtHasHereString || (openLine >= 0 && openLine < len(lines) && strings.Contains(lines[openLine], "<<<"))
+			if r.Hdoc != nil {
+				start := int(r.Hdoc.Pos().Line()) - 1
+				end := int(r.Hdoc.End().Line()) - 1
+				if start < 0 {
+					start = 0
 				}
-				i += 3 + next
-				atWordStart = true
+				if end >= len(lines) {
+					end = len(lines) - 1
+				}
+				if end+1 > cursor {
+					cursor = end + 1
+				}
+				if end+1 > stmtEndLine {
+					stmtEndLine = end + 1
+				}
+				if !trailing {
+					continue
+				}
+				if hasHereString {
+					if preserveHereStringCredentials || hasHeredocExpansions(r.Hdoc) {
+						continue
+					}
+				} else if openLine < 0 || openLine >= len(lines) || heredocMarker(lines[openLine]) == "" {
+					continue
+				}
+				for i := start; i <= end; i++ {
+					skip[i] = true
+				}
 				continue
 			}
-			return extractHeredocMarker(s[i+2:])
-		case strings.ContainsRune(" \t;|&()<>", rune(c)):
-			atWordStart = true
-			i++
-		default:
-			atWordStart = false
-			i++
+			// Empty heredoc: strip its terminator line so quotes in the delimiter
+			// cannot leak into stripQuotedText.
+			start := int(r.Word.End().Line())
+			if cursor > start {
+				start = cursor
+			}
+			for start > 0 && start < len(lines) && strings.HasSuffix(strings.TrimSuffix(lines[start-1], "\r"), "\\") {
+				start++
+			}
+			delim := unquoteHeredocDelim(r.Word)
+			for i := start; i < len(lines); i++ {
+				cand := strings.TrimSuffix(lines[i], "\r")
+				if r.Op == syntax.DashHdoc {
+					cand = strings.TrimLeft(cand, "\t")
+				}
+				if cand == delim {
+					cursor = i + 1
+					if i+1 > stmtEndLine {
+						stmtEndLine = i + 1
+					}
+					if trailing && (hasHereString || (openLine >= 0 && openLine < len(lines) && heredocMarker(lines[openLine]) != "")) {
+						skip[i] = true
+					}
+					break
+				}
+			}
+		}
+		if stmtEndLine > parsedThroughLine {
+			parsedThroughLine = stmtEndLine
+		}
+		return true
+	})
+	if err != nil && parsedThroughLine < len(lines) {
+		// Strip only closed heredocs on non-here-string lines in an unparsed
+		// tail so a bad expansion inside a later heredoc cannot leak unbalanced
+		// quotes while unclosed heredocs and here-strings fail closed.
+		for i := parsedThroughLine; i < len(lines); i++ {
+			if strings.Contains(lines[i], "<<<") {
+				continue
+			}
+			marker := heredocMarker(lines[i])
+			if marker == "" {
+				continue
+			}
+			for j := i + 1; j < len(lines); j++ {
+				if strings.TrimSpace(lines[j]) == marker {
+					for k := i + 1; k <= j; k++ {
+						skip[k] = true
+					}
+					i = j
+					break
+				}
+			}
 		}
 	}
-	return ""
+	out := make([]string, 0, len(lines))
+	for i, line := range lines {
+		if !skip[i] {
+			out = append(out, line)
+		}
+	}
+	return strings.Join(out, "\n")
 }
 
-// skipHereStringOperand advances past optional horizontal whitespace and the
-// shell word following "<<<". It returns (0, false) if the operand is missing
-// or has an unterminated quote or trailing escape.
-func skipHereStringOperand(s string) (int, bool) {
-	i := 0
-	for i < len(s) && (s[i] == ' ' || s[i] == '\t') {
-		i++
+func isTrailingHeredocRedirect(command string, r *syntax.Redirect) bool {
+	if r.Word == nil {
+		return false
 	}
-	if i < len(s) && s[i] == '#' {
-		return 0, false
+	end := int(r.Word.End().Offset())
+	if end < 0 || end > len(command) {
+		return false
 	}
-	start := i
-	for i < len(s) {
-		c := s[i]
-		switch {
-		case c == '\'' || c == '"' || (c == '$' && i+1 < len(s) && s[i+1] == '\''):
-			next, ok := skipQuoted(s, i)
-			if !ok {
-				return 0, false
+	rest := command[end:]
+	if nl := strings.IndexByte(rest, '\n'); nl >= 0 {
+		rest = rest[:nl]
+	}
+	return strings.TrimSpace(rest) == ""
+}
+
+func hasHeredocExpansions(hdoc *syntax.Word) bool {
+	found := false
+	syntax.Walk(hdoc, func(n syntax.Node) bool {
+		if found {
+			return false
+		}
+		switch n.(type) {
+		case *syntax.CmdSubst, *syntax.ArithmExp, *syntax.ProcSubst, *syntax.ParamExp:
+			found = true
+			return false
+		}
+		return true
+	})
+	return found
+}
+
+func unquoteHeredocDelim(w *syntax.Word) string {
+	var b strings.Builder
+	for _, part := range w.Parts {
+		switch p := part.(type) {
+		case *syntax.Lit:
+			s := p.Value
+			for i := 0; i < len(s); i++ {
+				if s[i] == '\\' && i+1 < len(s) {
+					i++
+				}
+				b.WriteByte(s[i])
 			}
-			i = next
-		case c == '\\':
-			if i+1 >= len(s) {
-				return 0, false
+		case *syntax.SglQuoted:
+			b.WriteString(p.Value)
+		case *syntax.DblQuoted:
+			for _, dp := range p.Parts {
+				if lit, ok := dp.(*syntax.Lit); ok {
+					b.WriteString(lit.Value)
+				} else {
+					_ = syntax.NewPrinter().Print(&b, dp)
+				}
 			}
-			i += 2
-		case strings.ContainsRune(" \t<>;&|()", rune(c)):
-			return i, i > start
 		default:
-			i++
+			_ = syntax.NewPrinter().Print(&b, p)
 		}
 	}
-	return i, i > start
+	return b.String()
 }
 
 func stripQuotedText(value string) string {
