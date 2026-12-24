@@ -691,6 +691,58 @@ func TestShutdownFlushDuringRenewalWindow(t *testing.T) {
 	}
 }
 
+func TestShutdownDrainsRecoveredBacklog(t *testing.T) {
+	var online atomic.Bool
+	var received atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != BatchEndpoint {
+			t.Errorf("unexpected request: %s", r.URL.Path)
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		var batch Batch
+		if err := json.NewDecoder(r.Body).Decode(&batch); err != nil {
+			t.Error(err)
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		if !online.Load() {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		received.Add(int32(len(batch.Events)))
+		w.WriteHeader(http.StatusAccepted)
+	}))
+	defer server.Close()
+	now := time.Now().UTC()
+	queue := NewQueue(DefaultMaxQueueEvents, DefaultFlushThreshold)
+	for i := 0; i < DefaultMaxQueueEvents; i++ {
+		queue.Enqueue(Event{Kind: EventKindExec, Comm: "ls", Argv: []string{"ls", "-l"}})
+	}
+	shipper, err := NewShipper(ShipperOptions{
+		Enroll:   EnrollConfig{CloudURL: server.URL, AllowHTTPLoopback: true, EnrolmentToken: "synthetic"},
+		StateDir: t.TempDir(), Queue: queue, HTTPClient: server.Client(),
+		Now: func() time.Time { return now },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	shipper.creds = &Credentials{CloudURL: server.URL, ClientSecret: "synthetic", ExpiresAt: now.Add(24 * time.Hour).Format(time.RFC3339)}
+	if err := shipper.Step(t.Context()); err == nil || queue.Len() != DefaultMaxQueueEvents {
+		t.Fatalf("failed upload: err=%v queued=%d", err, queue.Len())
+	}
+	// Connectivity recovers during retry backoff, just before shutdown.
+	online.Store(true)
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	if err := shipper.Run(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if received.Load() != DefaultMaxQueueEvents || queue.Len() != 0 || queue.DroppedTotal() != 0 {
+		t.Fatalf("shutdown received=%d queued=%d dropped=%d", received.Load(), queue.Len(), queue.DroppedTotal())
+	}
+}
+
 func TestQueuePopBatchAccountsForJSONEscaping(t *testing.T) {
 	q := NewQueue(64, 50)
 	// '<' expands 6x to '\u003c' under Go's encoding/json; 16 * 16,000 raw bytes would

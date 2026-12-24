@@ -348,7 +348,7 @@ func (s *Shipper) Run(ctx context.Context) error {
 			flushCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 			defer cancel()
 			if s.usableCredential(s.opts.Now()) {
-				_ = s.flushAll(flushCtx, 3)
+				_ = s.flushAll(flushCtx, max(1, s.opts.Queue.Len()))
 			}
 			return nil
 		case <-s.opts.Queue.Notify():
