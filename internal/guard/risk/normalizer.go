@@ -516,9 +516,12 @@ func stripHereDocs(command string) string {
 	return strings.Join(out, "\n")
 }
 
+// heredocMarker returns the terminator of a heredoc opened on line, or "".
+// Lines whose first "<<" is a here-string ("<<<...") fail closed and return ""
+// so here-strings cannot hide subsequent commands or executable heredoc bodies.
 func heredocMarker(line string) string {
 	idx := strings.Index(line, "<<")
-	if idx < 0 {
+	if idx < 0 || (idx+2 < len(line) && line[idx+2] == '<') {
 		return ""
 	}
 	marker := strings.TrimSpace(line[idx+2:])
