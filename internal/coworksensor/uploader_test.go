@@ -692,6 +692,16 @@ func TestShutdownFlushDuringRenewalWindow(t *testing.T) {
 }
 
 func TestShutdownDrainsRecoveredBacklog(t *testing.T) {
+	testShutdownDrain(t, DefaultMaxQueueEvents, false)
+}
+
+func TestShutdownDrainsEventDuringUpload(t *testing.T) {
+	testShutdownDrain(t, 1, true)
+}
+
+func testShutdownDrain(t *testing.T, initial int, enqueueDuringUpload bool) {
+	t.Helper()
+	queue := NewQueue(DefaultMaxQueueEvents, DefaultFlushThreshold)
 	var online atomic.Bool
 	var received atomic.Int32
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -710,13 +720,14 @@ func TestShutdownDrainsRecoveredBacklog(t *testing.T) {
 			w.WriteHeader(http.StatusServiceUnavailable)
 			return
 		}
-		received.Add(int32(len(batch.Events)))
+		if received.Add(int32(len(batch.Events))) == 1 && enqueueDuringUpload {
+			queue.Enqueue(Event{Kind: EventKindExec, Comm: "id"})
+		}
 		w.WriteHeader(http.StatusAccepted)
 	}))
 	defer server.Close()
 	now := time.Now().UTC()
-	queue := NewQueue(DefaultMaxQueueEvents, DefaultFlushThreshold)
-	for i := 0; i < DefaultMaxQueueEvents; i++ {
+	for i := 0; i < initial; i++ {
 		queue.Enqueue(Event{Kind: EventKindExec, Comm: "ls", Argv: []string{"ls", "-l"}})
 	}
 	shipper, err := NewShipper(ShipperOptions{
@@ -728,7 +739,7 @@ func TestShutdownDrainsRecoveredBacklog(t *testing.T) {
 		t.Fatal(err)
 	}
 	shipper.creds = &Credentials{CloudURL: server.URL, ClientSecret: "synthetic", ExpiresAt: now.Add(24 * time.Hour).Format(time.RFC3339)}
-	if err := shipper.Step(t.Context()); err == nil || queue.Len() != DefaultMaxQueueEvents {
+	if err := shipper.Step(t.Context()); err == nil || queue.Len() != initial {
 		t.Fatalf("failed upload: err=%v queued=%d", err, queue.Len())
 	}
 	// Connectivity recovers during retry backoff, just before shutdown.
@@ -738,7 +749,11 @@ func TestShutdownDrainsRecoveredBacklog(t *testing.T) {
 	if err := shipper.Run(ctx); err != nil {
 		t.Fatal(err)
 	}
-	if received.Load() != DefaultMaxQueueEvents || queue.Len() != 0 || queue.DroppedTotal() != 0 {
+	want := initial
+	if enqueueDuringUpload {
+		want++
+	}
+	if int(received.Load()) != want || queue.Len() != 0 || queue.DroppedTotal() != 0 {
 		t.Fatalf("shutdown received=%d queued=%d dropped=%d", received.Load(), queue.Len(), queue.DroppedTotal())
 	}
 }
