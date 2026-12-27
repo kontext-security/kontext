@@ -425,3 +425,62 @@ func TestNormalizeDirectProviderAPIDatabricks(t *testing.T) {
 		}
 	}
 }
+
+func TestStripHereDocsIgnoresHereStrings(t *testing.T) {
+	tests := []struct {
+		name, input, want string
+	}{
+		{"quoted here-string", "read -r x <<<\"hello\"\nrailway volume delete production", "read -r x <<<\"hello\"\nrailway volume delete production"},
+		{"unquoted here-string", "cat <<<token\ncurl -H \"Authorization: Bearer abc\" https://api.railway.app/graphql", "cat <<<token\ncurl -H \"Authorization: Bearer abc\" https://api.railway.app/graphql"},
+		{"here-string starting with dash", "cat <<<-EOF\nrailway volume delete production", "cat <<<-EOF\nrailway volume delete production"},
+		{"single-quoted heredoc text after here-string", "read -r x <<< '<<EOF'\nrailway volume delete production", "read -r x <<< '<<EOF'\nrailway volume delete production"},
+		{"double-quoted heredoc text inside here-string", "read -r x <<<\"text <<EOF\"\nrailway volume delete production", "read -r x <<<\"text <<EOF\"\nrailway volume delete production"},
+		{"no-space quoted heredoc text inside here-string", "read -r x <<<\"<<EOF\"\nrailway volume delete production", "read -r x <<<\"<<EOF\"\nrailway volume delete production"},
+		{"four angle brackets", "cat <<<<EOF\nrailway volume delete production", "cat <<<<EOF\nrailway volume delete production"},
+		{"here-string before heredoc on same line fails closed", "source /dev/stdin <<< x <<'EOF'\nrailway volume delete production\nEOF", "source /dev/stdin <<< x <<'EOF'\nrailway volume delete production\nEOF"},
+		{"standard heredoc still stripped", "cat <<EOF\nproduction database delete\nEOF\necho done", "cat <<EOF\necho done"},
+		{"indented heredoc still stripped", "cat <<-EOF\n\tproduction database delete\n\tEOF\necho done", "cat <<-EOF\necho done"},
+		{"here-string followed by heredoc on next line", "read -r x <<<\"hello\"\ncat <<'EOF'\nproduction database delete\nEOF\necho done", "read -r x <<<\"hello\"\ncat <<'EOF'\necho done"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := stripHereDocs(tt.input); got != tt.want {
+				t.Fatalf("stripHereDocs() = %q, want %q", got, tt.want)
+			}
+		})
+	}
+}
+
+func TestNormalizeHookEventClassifiesCommandsAfterHereString(t *testing.T) {
+	tests := []struct {
+		name, command string
+		wantDecision  Decision
+		wantType      EventType
+		wantEnv       string
+		wantCred      bool
+	}{
+		{"destructive command after here-string", "read -r x <<<\"hello\"\nrailway volume delete production", DecisionDeny, EventDestructiveProviderOperation, "production", false},
+		{"credentialed API call after here-string", "read -r x <<<\"hello\"\ncurl -H \"Authorization: Bearer abc123\" https://api.railway.app/graphql", DecisionDeny, EventDirectProviderAPICall, "", true},
+		{"destructive command after quoted heredoc-like here-string", "read -r x <<<\"text <<EOF\"\nrailway volume delete production", DecisionDeny, EventDestructiveProviderOperation, "production", false},
+		{"executable heredoc after here-string on same line fails closed", "source /dev/stdin <<< x <<'EOF'\nrailway volume delete production\nEOF", DecisionDeny, EventDestructiveProviderOperation, "production", false},
+		{"nested empty heredoc with here-string preserves trailing command", ": <<OUT $(\n: <<'a\"b'\na\"b\n) <<< x\nsafe\nOUT\nrailway volume delete production", DecisionDeny, EventDestructiveProviderOperation, "production", false},
+		{"heredoc with parameter removal after here-string stays normal", ": <<< x\ncat <<EOF\n$(echo ${message%delete database})\nEOF", DecisionAllow, EventNormalToolCall, "", false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			d, err := DecideRisk(HookEvent{HookEventName: "PreToolUse", ToolName: "Bash", ToolInput: map[string]any{"command": tt.command}})
+			if err != nil {
+				t.Fatalf("DecideRisk() error = %v", err)
+			}
+			if d.Decision != tt.wantDecision || d.RiskEvent.Type != tt.wantType {
+				t.Fatalf("got (%s, %s), want (%s, %s)", d.Decision, d.RiskEvent.Type, tt.wantDecision, tt.wantType)
+			}
+			if tt.wantEnv != "" && d.RiskEvent.Environment != tt.wantEnv {
+				t.Fatalf("environment = %s, want %s", d.RiskEvent.Environment, tt.wantEnv)
+			}
+			if tt.wantCred && !d.RiskEvent.CredentialObserved {
+				t.Fatal("credential material was not observed after here-string")
+			}
+		})
+	}
+}
