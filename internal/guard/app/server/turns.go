@@ -187,6 +187,8 @@ func turnAgent(agent string) string {
 		return "codex"
 	case "antigravity":
 		return "antigravity"
+	case "opencode":
+		return "opencode"
 	default:
 		return ""
 	}

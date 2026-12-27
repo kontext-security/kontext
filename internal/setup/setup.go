@@ -186,6 +186,9 @@ func Run(ctx context.Context, opts Options) (retErr error) {
 	if err := preflightAntigravityHooks(binary, antigravityHooksPath()); err != nil {
 		return err
 	}
+	if err := preflightOpenCodePlugin(binary); err != nil {
+		return err
+	}
 
 	ok, err := prepareManagedEnvironment(ctx, opts, settingsData)
 	if err != nil {
@@ -519,6 +522,8 @@ func Run(ctx context.Context, opts Options) (retErr error) {
 				fmt.Fprintf(opts.Stdout, "  ✓ Cursor hooks installed (%s)\n", installed)
 			case "antigravity":
 				fmt.Fprintf(opts.Stdout, "  ✓ Antigravity hooks installed (%s)\n", installed)
+			case "opencode":
+				fmt.Fprintf(opts.Stdout, "  ✓ OpenCode plugin installed (%s). Restart running OpenCode sessions to load it.\n", installed)
 			case "feature":
 				if r.Err != nil {
 					fmt.Fprintf(opts.Stderr, "note: could not enable the Codex hooks feature automatically (%v); set `[features].hooks = true` in ~/.codex/config.toml or the hooks will not run.\n", r.Err)
@@ -1016,6 +1021,28 @@ func antigravityHooksPath() string {
 // preflightAntigravityHooks does the same for Antigravity's hooks file.
 func preflightAntigravityHooks(binary, path string) error {
 	return preflightHooksFile("Antigravity", binary, path, antigravitymanaged.MergeManagedHooks)
+}
+
+// Use the installer's ownership checks before setup writes credentials.
+func preflightOpenCodePlugin(binary string) error {
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return err
+	}
+	var path string
+	err = hookinstall.Install(hookinstall.Options{
+		Scope: hookinstall.User, Home: home, Binary: binary, Setup: true, DryRun: true,
+		Skip:      func(file hookinstall.File) bool { return file.Kind != "opencode" },
+		SkipAgent: func(agent string) bool { return hookAgentAbsent(home, agent) },
+		Report:    func(r hookinstall.Result) { path = r.File.Path },
+	})
+	if err == nil && path != "" {
+		err = writableDir(path)
+	}
+	if err != nil {
+		return fmt.Errorf("check OpenCode plugin: %w\n\nFix the plugin path, then rerun setup.\nNothing changed.", err)
+	}
+	return nil
 }
 
 func preflightHooksFile(agent, binary, path string, merge func(map[string]any, string) error) error {

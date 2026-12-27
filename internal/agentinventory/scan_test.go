@@ -278,3 +278,27 @@ func TestLastActivityPrioritizesRecentDirectoriesWithoutPruningOldOnes(t *testin
 		})
 	}
 }
+
+func TestOpenCodeActivity(t *testing.T) {
+	home := t.TempDir()
+	writeHomeFile(t, home, ".config/opencode/opencode.json", "{}")
+	now := time.Now().UTC().Truncate(time.Second)
+	env := func(key string) string {
+		if key == "XDG_DATA_HOME" {
+			return filepath.Join(home, "data")
+		}
+		return ""
+	}
+	for i, file := range []string{"opencode.db", "opencode.db-wal", "storage/session.json"} {
+		path := filepath.Join("data", "opencode", file)
+		writeHomeFile(t, home, path, "metadata only")
+		at := now.Add(time.Duration(i) * time.Minute)
+		if err := os.Chtimes(filepath.Join(home, path), at, at); err != nil {
+			t.Fatal(err)
+		}
+		inv := Scan(t.Context(), home, env, now, ScanOptions{})
+		if len(inv.Agents) != 1 || inv.Agents[0].ID != "opencode" || inv.Agents[0].LastActivityAt == nil || *inv.Agents[0].LastActivityAt != at.Format(time.RFC3339) {
+			t.Fatalf("newest file %s: %+v", file, inv.Agents)
+		}
+	}
+}

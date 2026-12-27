@@ -26,6 +26,14 @@ func TestParseVersion(t *testing.T) {
 // The daemon's PATH may not hold the folders agents install to, so a program
 // in one of the fixed folders counts without being on PATH.
 func TestProgramInAFixedFolderCounts(t *testing.T) {
+	t.Run("OpenCode shell installer", func(t *testing.T) {
+		home := t.TempDir()
+		executableFixture(t, filepath.Join(home, ".opencode", "bin", "opencode"))
+		t.Setenv("PATH", t.TempDir())
+		if got, err := agentInstalled(home, "opencode", map[string]bool{}); got != InstalledYes || err != nil {
+			t.Fatalf("installed = %s, %v", got, err)
+		}
+	})
 	t.Run("a program", func(t *testing.T) {
 		home := t.TempDir()
 		executableFixture(t, filepath.Join(home, ".local", "bin", "codex"))

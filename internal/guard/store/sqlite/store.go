@@ -2097,6 +2097,8 @@ func hostedAgentIdentity(agent string) (string, string) {
 		return "anthropic", "claude_cowork"
 	case "antigravity":
 		return "google", "antigravity"
+	case "opencode":
+		return "anomaly", "opencode"
 	default:
 		return "", strings.TrimSpace(agent)
 	}

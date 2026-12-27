@@ -252,3 +252,25 @@ when { context has tool && context.tool.provider == "atlassian" && ["write", "de
 	deployment := cedarTestDeployment(t, cedareval.RolloutModeEnforce, policy)
 	return newCedarPolicyProvider(staticHookPolicy{}, staticCedarSnapshots{snapshot: cedarpolicy.Snapshot{Deployment: &deployment, LastKnownGood: &deployment, State: cedarpolicy.StateSuccess}}, CedarEnforcementRemote)
 }
+
+func TestOpenCodeMCPAliasPreservesBothDenials(t *testing.T) {
+	home := useMCPHome(t)
+	for _, key := range []string{"XDG_CONFIG_HOME", "OPENCODE_CONFIG", "OPENCODE_CONFIG_DIR", "OPENCODE_CONFIG_CONTENT"} {
+		t.Setenv(key, "")
+	}
+	writeConfig(t, filepath.Join(home, ".config/opencode/opencode.json"),
+		`{"mcp":{"work":{"type":"remote","url":"https://mcp.atlassian.com/v1/sse"}}}`)
+	event := cedarHookEvent("mcp__work__getTeam", nil)
+	event.Agent = "opencode"
+	for _, id := range []string{"mcp__work__getTeam", "atlassian-mcp/getTeam", "unrelated"} {
+		policy := fmt.Sprintf(`@id("allow") permit(principal, action, resource);
+			@id("blocked") forbid(principal, action, resource == Kontext::Tool::%q);`, id)
+		deployment := cedarTestDeployment(t, cedareval.RolloutModeEnforce, policy)
+		snapshot := cedarpolicy.Snapshot{Deployment: &deployment, State: cedarpolicy.StateSuccess}
+		provider := newCedarPolicyProvider(staticHookPolicy{}, staticCedarSnapshots{snapshot: snapshot}, CedarEnforcementRemote)
+		got, err := provider.DecideHook(t.Context(), event)
+		if err != nil || got.Cedar == nil || (got.Decision == risk.DecisionDeny) != (id != "unrelated") {
+			t.Fatalf("forbid %q: %+v, %v", id, got, err)
+		}
+	}
+}

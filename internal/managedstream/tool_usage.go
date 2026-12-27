@@ -62,7 +62,7 @@ func flushToolUsage(ctx context.Context, opts Options) error {
 	defer store.Close()
 	limit := 50
 	for {
-		records, err := store.PendingToolUsage(ctx, limit)
+		records, err := store.PendingToolUsageForExport(ctx, limit, OpenCodeExportsEnabled())
 		if err != nil {
 			return err
 		}

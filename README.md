@@ -50,8 +50,8 @@ no decision, so the agent's own permission settings apply.
 - **Managed rollout:** distribute policy and review redacted records across an
   organization.
 
-Kontext currently supports **Claude Code, Claude Cowork, Codex, Cursor, and
-Antigravity**. Exact event and enforcement coverage varies by agent—see the
+Kontext currently supports **Claude Code, Claude Cowork, Codex, Cursor,
+Antigravity, and OpenCode v1**. Exact event and enforcement coverage varies by agent—see the
 [agent support matrix](docs/coverage.md).
 
 Managed Claude hooks recognize Cowork sessions with either full or shortened
@@ -290,6 +290,7 @@ it receives, which events can block, and how each integration is installed.
 | **Claude Cowork** | Claude Code-compatible session and tool events | Pre-tool-use | Configure the hook inside the Cowork environment |
 | **Cursor** | Session lifecycle, prompt submission (IDE only), pre-tool-use, successful and failed post-tool-use, stop | Pre-tool-use | Installed by `kontext setup` |
 | **Antigravity** | Session start, prompt submission, pre-tool-use, successful and failed post-tool-use, stop | Pre-tool-use | Installed by `kontext setup` |
+| **OpenCode v1** | Session creation, prompt, tool request and outcome, idle, subagent stop, deletion | Pre-tool-use | Per-user plugin, loaded on next OpenCode start |
 
 See the [agent support matrix](docs/coverage.md) for exact behavior, deployment
 scope, and known gaps. It is the authoritative source for enforcement coverage.

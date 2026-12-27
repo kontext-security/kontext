@@ -475,7 +475,7 @@ func TestRefreshStaleHooksAndRemoveDryRun(t *testing.T) {
 				t.Fatal(err)
 			}
 			// The user's Claude settings file stays; only its hooks go.
-			if want := map[Scope]int{User: 4, System: 4}[scope]; strings.Count(out.String(), "would-remove\t") != want {
+			if want := map[Scope]int{User: 5, System: 4}[scope]; strings.Count(out.String(), "would-remove\t") != want {
 				t.Fatal(&out)
 			}
 			for _, d := range defs {
@@ -491,24 +491,31 @@ func TestRefreshStaleHooksAndRemoveDryRun(t *testing.T) {
 
 func TestForeignOnlyFilesUnchangedOnRemoval(t *testing.T) {
 	opts, defs := fixture(t, System)
-	data := []string{`{"permissions":{}}`, `{"hooks":{"Stop":[{"hooks":[{"type":"command","command":"echo foreign"}]}]}}`, "[features]\nhooks = true\n", `{"version":1,"hooks":{"stop":[{"command":"echo foreign"}]}}`, `{"other":{"Stop":[{"type":"command","command":"echo foreign"}]}}`}
-	i := 0
+	data := map[string]string{
+		"claude":      `{"permissions":{}}`,
+		"codex":       `{"hooks":{"Stop":[{"hooks":[{"type":"command","command":"echo foreign"}]}]}}`,
+		"feature":     "[features]\nhooks = true\n",
+		"cursor":      `{"version":1,"hooks":{"stop":[{"command":"echo foreign"}]}}`,
+		"antigravity": `{"other":{"Stop":[{"type":"command","command":"echo foreign"}]}}`,
+		"opencode":    `export default async () => ({})`,
+	}
 	for _, d := range defs {
 		for _, f := range d.Files {
-			write(t, f.Path, data[i], 0644)
-			i++
+			write(t, f.Path, data[f.Kind], 0644)
 		}
 	}
 	if err := runDefinitions(opts, defs, true); err != nil {
 		t.Fatal(err)
 	}
-	i = 0
+	opts.PerUser = true
+	if err := runDefinitions(opts, defs, true); err != nil {
+		t.Fatal(err)
+	}
 	for _, d := range defs {
 		for _, f := range d.Files {
-			if got := read(t, f.Path); got != data[i] {
+			if got := read(t, f.Path); got != data[f.Kind] {
 				t.Fatalf("foreign file changed %s", f.Path)
 			}
-			i++
 		}
 	}
 }
@@ -1343,7 +1350,7 @@ func TestSkipAgentAsksOnlyAboutAgentsThePassReaches(t *testing.T) {
 func TestSystemDiagnosisWithoutHomeIgnoresTheWorkingDirectory(t *testing.T) {
 	t.Setenv("CODEX_HOME", "")
 	t.Setenv("CLAUDE_CONFIG_DIR", "")
-	agents := map[string][2]string{"claude_code": {"claude", "Claude.app"}, "codex": {"codex", "Codex.app"}, "cursor": {"cursor-agent", "Cursor.app"}, "antigravity": {"agy", "Antigravity.app"}}
+	agents := map[string][2]string{"claude_code": {"claude", "Claude.app"}, "codex": {"codex", "Codex.app"}, "cursor": {"cursor-agent", "Cursor.app"}, "antigravity": {"agy", "Antigravity.app"}, "opencode": {"opencode", "OpenCode.app"}}
 	decoy := t.TempDir()
 	for _, dir := range []string{".local/bin", ".codex"} {
 		if err := os.MkdirAll(filepath.Join(decoy, dir), 0o755); err != nil {

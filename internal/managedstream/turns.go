@@ -5,12 +5,19 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"os"
 	"time"
 
 	"github.com/kontext-security/kontext/internal/diagnostic"
 	"github.com/kontext-security/kontext/internal/guard/store/sqlite"
 	"github.com/kontext-security/kontext/internal/payloadcapture"
 )
+
+// OpenCodeExportsEnabled gates wire fields old collectors reject. Keep
+// local records pending until the collector accepts the new agent.
+func OpenCodeExportsEnabled() bool {
+	return os.Getenv("KONTEXT_OPENCODE_EXPORTS") == "1"
+}
 
 // flushTurns uploads minted turns, each batch with only the sessions its
 // turns name. The hosted ledger also accepts one recovery of a skipped excerpt;
@@ -25,7 +32,7 @@ func flushTurns(ctx context.Context, opts Options) error {
 	defer store.Close()
 	limit := 50
 	for {
-		turns, err := store.PendingTurns(ctx, limit)
+		turns, err := store.PendingTurnsForExport(ctx, limit, OpenCodeExportsEnabled())
 		if err != nil {
 			return err
 		}
@@ -112,8 +119,8 @@ func withSessionAgents(turns []sqlite.TurnRecord, sessions []sqlite.LedgerRecord
 			agents[id] = "cowork"
 		case "codex":
 			agents[id] = "codex"
-		case "antigravity":
-			agents[id] = "antigravity"
+		case "antigravity", "opencode":
+			agents[id] = agent
 		}
 	}
 	var orphans []string

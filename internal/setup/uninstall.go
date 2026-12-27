@@ -98,6 +98,8 @@ func Uninstall(ctx context.Context, opts Options) error {
 	}
 	if err := hookinstall.Remove(hookinstall.Options{
 		Scope: hookinstall.User, Home: home, Setup: true, ClaudePath: managedSettingsPath, CursorPath: cursorHooksPath, CodexPath: codexSystemHooks,
+		// On a managed Mac the organization's daemon owns the per-user plugin.
+		Skip: func(file hookinstall.File) bool { return organizationManaged && file.Kind == "opencode" },
 		Report: func(r hookinstall.Result) {
 			switch r.File.Kind {
 			case "codex":
@@ -125,6 +127,15 @@ func Uninstall(ctx context.Context, opts Options) error {
 					fmt.Fprintf(opts.Stdout, "  ✓ Antigravity hooks removed (%s)\n", r.File.Path)
 				default:
 					fmt.Fprintf(opts.Stdout, "  • No Antigravity hooks to remove (%s)\n", r.File.Path)
+				}
+			case "opencode":
+				switch {
+				case r.Err != nil:
+					fmt.Fprintf(opts.Stderr, "warning: OpenCode plugin could not be removed from %s (%v)\n", r.File.Path, r.Err)
+				case r.Action == "remove":
+					fmt.Fprintf(opts.Stdout, "  ✓ OpenCode plugin removed (%s)\n", r.File.Path)
+				default:
+					fmt.Fprintf(opts.Stdout, "  • No managed OpenCode plugin to remove (%s)\n", r.File.Path)
 				}
 			case "claude-user":
 				if r.Err != nil {

@@ -2,6 +2,8 @@ package readers
 
 import (
 	"fmt"
+	"maps"
+	"strings"
 	"testing"
 )
 
@@ -171,5 +173,75 @@ func TestFactoryAutonomyKeys(t *testing.T) {
 				t.Fatalf("%s %s: %+v %v", shape, level, c, err)
 			}
 		}
+	}
+}
+
+func TestOpenCodeConfig(t *testing.T) {
+	for _, tc := range []struct{ permission, mode string }{
+		{`"allow"`, "auto"},
+		{`{"*":"allow"}`, "auto"},
+		{`{"*":"allow", "bash":"ask"}`, "default"},
+		{`{"*":"ask", "bash":{"*":"allow"}}`, "auto"},
+		{`{"*":"allow", "bash":{"git *":"ask"}}`, "auto"},
+		{`{"bash":{"git *":"allow"}}`, ""},
+	} {
+		c, err := OpenCodeConfig([]byte(`{"permission":` + tc.permission + `}`))
+		if err != nil || c.DefaultMode != tc.mode {
+			t.Errorf("%s: got %q, %v, want %q", tc.permission, c.DefaultMode, err, tc.mode)
+		}
+	}
+	data := []byte(`{ // Disabled servers shadow earlier declarations.
+		"permission":{"*":"allow"},
+		"mcp":{"x":{"enabled":false,"url":"https://example.test/mcp"},},
+	}`)
+	c, err := OpenCodeConfig(data)
+	m, exists := c.MCPServers["x"]
+	if err != nil || !exists || m.URL != "" || m.Command != "" {
+		t.Fatalf("disabled: %+v %v", c, err)
+	}
+	legacy, err := OpenCode(data)
+	if err != nil || legacy.DefaultMode != "" || legacy.MCPServers["x"].URL == "" {
+		t.Fatalf("compatible client: %+v %v", legacy, err)
+	}
+}
+
+func TestOpenCodeRegistryPlugins(t *testing.T) {
+	token := "ghp_" + strings.Repeat("x", 36)
+	data := []byte(`{"plugin":[
+		"foo@1", ["@scope/pkg@2.0.0", {"option":"never cache this"}], "foo@latest", "npm:@org/one@^1.0",
+		"https://example.test/a", "file:///tmp/plugin.ts", "relative/path", "../local", "hook.mjs",
+		"@scope/pkg/nested", ["./entry",{}], "export default 0", "alias@file:local", "` + token + `",
+	]}`)
+	c, err := OpenCodeConfig(data)
+	want := map[string]bool{"foo": true, "@scope/pkg": true, "@org/one": true}
+	if err != nil || !maps.Equal(c.PluginStates, want) {
+		t.Fatalf("registry plugin names: %+v %v", c, err)
+	}
+	legacy, err := OpenCode(data)
+	if err != nil || len(legacy.PluginStates) > 0 {
+		t.Fatalf("compatible client: %+v %v", legacy, err)
+	}
+}
+
+func TestOpenCodeExplicitBashRules(t *testing.T) {
+	data := []byte(`{"permission":{"bash":{
+		"*":"allow", "rm *":"allow", "git push --force *":"deny", "sudo *":"ask",
+		"rm /tmp/private":"allow", "curl --token value *":"allow", "curl https://example.test":"allow",
+		"unknown":"other", "sh ` + "ghp_" + strings.Repeat("x", 36) + `":"allow"
+	}}}`)
+	safeGrant := func(pattern string) string {
+		if strings.Contains(pattern, "--token") {
+			return "Bash(curl *)"
+		}
+		return pattern
+	}
+	c, err := OpenCodeConfigWithGrants(data, safeGrant)
+	want := map[string]string{"Bash(rm *)": "allow", "Bash(git push --force *)": "deny", "Bash(sudo *)": "ask"}
+	if err != nil || c.DefaultMode != "auto" || !maps.Equal(c.BashRules, want) {
+		t.Fatalf("explicit rules: %+v %v", c, err)
+	}
+	plain, err := OpenCodeConfig(data)
+	if err != nil || len(plain.BashRules) > 0 {
+		t.Fatalf("rules retained without a sanitizer: %+v %v", plain, err)
 	}
 }

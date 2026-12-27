@@ -569,8 +569,9 @@ func TestReadRuleRejectsOutsideRootsAndUserContent(t *testing.T) {
 func TestScanReusesUnchangedParseResults(t *testing.T) {
 	home := fixtureHome(t, "home_claude_full")
 	cache := map[string]fileResult{}
+	scanner := &Scanner{cache: cache}
 	run := func() (Report, int) {
-		r := scanCached(context.Background(), home, Environment{UID: 501}, []AgentLocation{{ID: "claude_code", ConfigPath: "~/.claude"}}, fixtureTime, filepath.Join(home, "managed"), cache, nil)
+		r := scanner.scanCached(context.Background(), home, Environment{UID: 501}, []AgentLocation{{ID: "claude_code", ConfigPath: "~/.claude"}}, fixtureTime, filepath.Join(home, "managed"))
 		opened := 0
 		for _, result := range cache {
 			if result.opened {

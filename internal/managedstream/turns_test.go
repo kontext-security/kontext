@@ -372,3 +372,58 @@ func TestFlushUploadsUsageWhenTurnsFail(t *testing.T) {
 		t.Fatalf("failed turns acknowledged: %+v, %v", turns, err)
 	}
 }
+
+func TestOpenCodeExportOptInKeepsBothQueuesMoving(t *testing.T) {
+	ctx := t.Context()
+	path := filepath.Join(t.TempDir(), "guard.db")
+	store, err := sqlite.OpenStore(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	for i, agent := range []string{"opencode", "claude"} {
+		if _, err := store.EnsureObservedSessionWithMode(ctx, agent, agent, "/tmp", "observe"); err != nil {
+			t.Fatal(err)
+		}
+		stamp := sqlite.FormatTurnTime(time.Unix(int64(i), 0))
+		turn := sqlite.TurnRecord{ID: "turn_" + agent, SessionID: agent, Agent: agent, StartedAt: stamp, Source: sqlite.TurnSourceUserPrompt, Prompt: sqlite.SizeOnlyTurnPrompt(sqlite.TurnPromptSkipped, 4)}
+		if err := store.SaveTurn(ctx, turn); err != nil {
+			t.Fatal(err)
+		}
+		record := modelusage.Record{SessionID: agent, MessageID: "m", Model: "example", Timestamp: stamp, ToolUseIDs: []string{"t"}, Tools: []modelusage.Tool{{ID: "t", Name: "Read"}}, TurnID: turn.ID}
+		if err := store.SaveToolUsage(ctx, agent, record); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var posted []string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var payload Payload
+		if err := json.NewDecoder(r.Body).Decode(&payload); err != nil {
+			t.Error(err)
+		}
+		for _, turn := range payload.Turns {
+			posted = append(posted, "turn/"+turn.Agent)
+		}
+		for _, row := range payload.ToolUsage {
+			posted = append(posted, "usage/"+row.Agent)
+		}
+	}))
+	defer server.Close()
+	opts := Options{DBPath: path, CloudURL: server.URL, InstallationID: "ins_test", InstallToken: "test"}
+	for _, tc := range []struct{ enabled, want string }{
+		{"", "turn/claude,usage/claude"},
+		{"1", "turn/opencode,usage/opencode"},
+	} {
+		t.Setenv("KONTEXT_OPENCODE_EXPORTS", tc.enabled)
+		posted = nil
+		if err := flushTurns(ctx, opts); err != nil {
+			t.Fatal(err)
+		}
+		if err := flushToolUsage(ctx, opts); err != nil {
+			t.Fatal(err)
+		}
+		if strings.Join(posted, ",") != tc.want {
+			t.Fatalf("enabled %q: posted %v", tc.enabled, posted)
+		}
+	}
+}

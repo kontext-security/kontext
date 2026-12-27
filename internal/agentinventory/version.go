@@ -199,7 +199,11 @@ func findCLI(home, name string, clean map[string]bool) (string, error) {
 	var failure error
 	// The daemon runs with a minimal PATH (under launchd on macOS), hence the
 	// fixed folders.
-	for _, dir := range append(filepath.SplitList(os.Getenv("PATH")), cliDirs(home)...) {
+	dirs := append(filepath.SplitList(os.Getenv("PATH")), cliDirs(home)...)
+	if name == "opencode" {
+		dirs = append(dirs, filepath.Join(home, ".opencode", "bin"))
+	}
+	for _, dir := range dirs {
 		if !filepath.IsAbs(dir) {
 			continue
 		}
