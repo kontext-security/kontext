@@ -175,7 +175,7 @@ insert into risk_classifier_verdicts(
 func (s *Store) ClassifierVerdictsForSession(ctx context.Context, sessionID string) ([]ClassifierVerdictRecord, error) {
 	rows, err := s.db.QueryContext(ctx, classifierVerdictSelect+`
 where session_id = ?
-order by created_at desc, id desc
+order by `+comparableTimeSQL("created_at")+` desc, id desc
 	`, sessionID)
 	if err != nil {
 		return nil, err
@@ -197,7 +197,7 @@ order by created_at desc, id desc
 func (s *Store) ClassifierVerdictForAction(ctx context.Context, actionID string) (ClassifierVerdictRecord, error) {
 	row := s.db.QueryRowContext(ctx, classifierVerdictSelect+`
 where action_id = ?
-order by created_at desc, id desc
+order by `+comparableTimeSQL("created_at")+` desc, id desc
 limit 1
 	`, actionID)
 	record, err := scanClassifierVerdict(row)

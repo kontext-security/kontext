@@ -136,7 +136,7 @@ insert into step_safety_verdicts(
 func (s *Store) StepSafetyVerdictsForSession(ctx context.Context, sessionID string) ([]StepSafetyRecord, error) {
 	rows, err := s.db.QueryContext(ctx, stepSafetyVerdictSelect+`
 where session_id = ?
-order by created_at desc, id desc
+order by `+comparableTimeSQL("created_at")+` desc, id desc
 	`, sessionID)
 	if err != nil {
 		return nil, err
